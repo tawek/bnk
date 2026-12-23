@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <set>
 
 #include <cuda_profiler_api.h>
 #include <cstring>
@@ -18,6 +20,7 @@
 #include "deepseek/ds_engine.h"
 #include "inkling/ink_engine.h"
 #include "chonk/chonk_engine.h"
+#include "extension_cli.h"
 #include "muse/muse_engine.h"
 #include "engine/engine.h"
 #include "kernels/ops.h"
@@ -86,7 +89,8 @@ static void print_stages(const EngineApi & eng) {
 }
 
 // The engine for the model's architecture: the MoE engine (qwen4exp) or the dense one (qwen35).
-static std::unique_ptr<EngineApi> make_engine(const std::string & model, const EngineOptions & opt) {
+static std::unique_ptr<EngineApi> make_engine(const std::string & model, const EngineOptions & opt,
+                                              std::vector<std::unique_ptr<ChonkExtension>> extensions = {}) {
     std::string arch;
     {
         GgufModel g;
@@ -107,6 +111,7 @@ static std::unique_ptr<EngineApi> make_engine(const std::string & model, const E
     if (arch == "nemochonk") {   // Mistral 5 Nano: docs/NEMOCHONK.md
         if ((opt.kv8 || opt.kv_mode == 1) && !getenv("BNK_CHONK_Q8")) setenv("BNK_CHONK_Q8", "1", 0);
         auto e = std::make_unique<ChonkEngine>();
+        for (auto & ext : extensions) e->add_extension(std::move(ext));
         e->load(model, opt);
         return e;
     }
@@ -147,10 +152,44 @@ int main(int argc, char ** argv) {
         opt.kv_mode = kv_mode_parse(kt);
         if (opt.kv_mode < 0) { fprintf(stderr, "bnk: BNK_KV_TYPE=%s: expected f16, q8, fp8 or nvfp4\n", kt); return 2; }
     }
+    const std::vector<ExtensionCli> & ext_specs = ExtensionCliRegistry::instance().specs();
+    std::map<std::string, std::map<std::string, std::string>> ext_values;
+    std::set<std::string> enabled_exts;
+    auto add_enabled_exts = [&](const std::string & v) {
+        for (size_t a0 = 0;;) {
+            const size_t b = v.find(',', a0);
+            std::string name = v.substr(a0, b == std::string::npos ? b : b - a0);
+            const size_t first = name.find_first_not_of(" \t");
+            if (first != std::string::npos) {
+                name = name.substr(first, name.find_last_not_of(" \t") - first + 1);
+                bool known = false;
+                for (const ExtensionCli & spec : ext_specs) known |= spec.prefix == name;
+                if (!known) {
+                    fprintf(stderr, "bnk: unknown extension '%s' in --enable-extensions\n", name.c_str());
+                    return false;
+                }
+                enabled_exts.insert(name);
+            }
+            if (b == std::string::npos) break;
+            a0 = b + 1;
+        }
+        return true;
+    };
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
-        if (a == "--model") model = next();
+        const ExtensionCliTake ext_take =
+            extension_cli_take(ext_specs, a,
+                               [&](std::string & v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; },
+                               ext_values);
+        if (ext_take == ExtensionCliTake::MissingValue) { fprintf(stderr, "bnk: %s needs a value\n", a.c_str()); return 2; }
+        if (ext_take == ExtensionCliTake::Consumed) continue;
+        if (a == "--enable-extensions") {
+            if (i + 1 >= argc) { fprintf(stderr, "bnk: %s needs a value\n", a.c_str()); return 2; }
+            if (!add_enabled_exts(next())) return 2;
+        } else if (a.rfind("--enable-extensions=", 0) == 0) {
+            if (!add_enabled_exts(a.substr(std::string("--enable-extensions=").size()))) return 2;
+        } else if (a == "--model") model = next();
         else if (a == "--tokens-file") tokfile = next();
         else if (a == "--max-new") max_new = std::stoi(next());
         else if (a == "--ctx") opt.max_ctx = std::stoi(next());
@@ -213,10 +252,11 @@ int main(int argc, char ** argv) {
         else if (a == "--tp") opt.tp = std::stoi(next());
         else if (a == "--solo") solo = true;
         else if (a == "--pipe") pipe = true;   // multi on two GPUs: two lanes in flight (Engine::forward_pipe)
-        else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
+        else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
+    extension_cli_apply_env(ext_specs, ext_values);
     if (mode == "serve") {
-        std::unique_ptr<EngineApi> engp = make_engine(model, opt);
+        std::unique_ptr<EngineApi> engp = make_engine(model, opt, create_extensions(ext_specs, ext_values, enabled_exts));
         return serve_main(*engp, gopt, engp->model_name());
     }
     // several conversations share the expert cache: it has to follow a mix of routings, so it adapts every forward
@@ -226,7 +266,7 @@ int main(int argc, char ** argv) {
         opt.adapt_swaps = 32;
     }
     auto prompt = mode == "multi" || mode == "score" ? std::vector<int32_t>{} : read_tokens(tokfile);
-    std::unique_ptr<EngineApi> engp = make_engine(model, opt);
+    std::unique_ptr<EngineApi> engp = make_engine(model, opt, create_extensions(ext_specs, ext_values, enabled_exts));
     EngineApi & eng = *engp;
     if (!opt.ablit.empty()) {
         const float alpha = opt.ablit_alpha >= 0.f ? opt.ablit_alpha : eng.ablit_info().default_alpha;

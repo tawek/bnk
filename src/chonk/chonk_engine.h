@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 
 #include "chonk/chonk_model.h"
+#include "chonk_extension.h"
 #include "chonk/chonk_mtp.h"
 #include "chonk/chonk_offload.h"
 #include "core/util.h"
@@ -32,6 +33,20 @@ class ChonkEngine : public EngineApi {
 public:
     ~ChonkEngine();
     void load(const std::string & path, const EngineOptions & opt);
+
+    // ---- Registered extensions. The code creating the engine installs
+    // extensions with add_extension() before load(); the engine only calls
+    // their hooks (load checks, window preparation, the anchored before-block
+    // hook, and invalidation whenever a history changes under prepared state).
+    // With no extension registered (or none active) every hook is absent and
+    // the engine runs its plain paths unchanged.
+    void add_extension(std::unique_ptr<ChonkExtension> ext) { extensions_.push_back(std::move(ext)); }
+    void clear_extensions() { extensions_.clear(); }
+    size_t extension_count() const { return extensions_.size(); }
+    // Prepare one window (built from a slot's history + tokens at pos0; pos0 may lag history.size() for prefix replay) against every registered extension; exact no-op when no extension is active.
+    void extensions_prepare_window(int slot, const int32_t * tokens, int T, int pos0);
+    // extensions_prepare_window for a whole batched window set: per-span contexts concatenated in span order. Each span's pos0 must equal its slot's history size.
+    void extensions_prepare_batch(std::vector<ExtensionSpan> spans);
 
     // ---- EngineApi
     std::vector<int> devices() const override;
@@ -122,6 +137,17 @@ public:
     // tests: the streams after every block of the last forward (host, [block][T][3][E]) when set before it
     bool dump_streams = false;
     std::vector<std::vector<float>> streams_dump;
+
+    // tests: called with "flush_write" / "extension" / "block" as an anchored hook runs
+    std::function<void(const char *)> block_hook_trace;
+    // tests: register + finish_install against this (possibly unloaded) engine's cfg_/defaults
+    void test_install_extension(std::unique_ptr<ChonkExtension> ext);
+    void test_seed_history(int slot, std::vector<int32_t> history);
+    // tests: give an unloaded engine a parking budget so park_slot/restore_parked
+    // can run their (stage-free) bookkeeping without loading a model
+    void test_set_park_gib(double gib) { opt_.park_gib = gib; }
+    std::vector<float> extension_test_hook(int T, int E, const std::vector<float> & S0, const WideWr * wr,
+                                           const std::vector<float> & u, bool * pend_cleared = nullptr);
 
 private:
     struct WinSpan {
@@ -275,6 +301,16 @@ private:
     int64_t ckpt_age_ = 0;
     int mtp_stage_ = 0;
     ChonkMtp mtp_;
+
+    std::vector<std::unique_ptr<ChonkExtension>> extensions_;
+
+    bool any_extension_active() const;
+    bool extension_anchor_on_stage(int si) const;
+    int extension_anchor_device(int layer) const; // device of the stage holding layer, stages_[0]->dev fallback
+    void extensions_prepare_spans(const std::vector<ExtensionSpan> & spans); // raw passthrough to extensions (pipelined prefix)
+    void extensions_prefetch(const std::vector<ExtensionSpan> & spans);      // warm caches for upcoming spans (prefill lookahead)
+    void extensions_invalidate();
+    void run_before_block_hooks(Stage & s, int bi, int T);
 
     void stage_res_to_mtp(int T);
     void feed_mtp_prefill_chunk(int slot, int buf, int n, int pos0);

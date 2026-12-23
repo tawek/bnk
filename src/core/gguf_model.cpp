@@ -39,7 +39,7 @@ static std::string fmt_shard(const std::string & prefix, int i, int n, const std
     return prefix + buf + suffix;
 }
 
-GgufModel::~GgufModel() {
+void GgufModel::clear_open_state() {
     {
         std::lock_guard<std::mutex> lk(reg_mu);
         auto & reg = registry();
@@ -56,10 +56,27 @@ GgufModel::~GgufModel() {
         if (m.fd >= 0) close(m.fd);
     }
     for (auto * c : ctx_) gguf_free(c);
+    paths_.clear();
+    ctx_.clear();
+    maps_.clear();
+    tensors_.clear();
+    index_.clear();
+    aliases_.clear();
+    alias_index_.clear();
 }
 
-void GgufModel::open(const std::string & path) {
-    paths_.clear();
+GgufModel::~GgufModel() { clear_open_state(); }
+
+void GgufModel::open(const std::string & path) { open_mode(path, OpenMode::kMulti); }
+
+void GgufModel::open_single(const std::string & path) { open_mode(path, OpenMode::kSingle); }
+
+void GgufModel::open_metadata(const std::string & path) { open_mode(path, OpenMode::kMetadata); }
+
+void GgufModel::open_mode(const std::string & path, OpenMode mode) {
+    // A reused object must not retain the previous file's contexts, mappings,
+    // or tensors (metadata mode below reads the just-parsed context).
+    clear_open_state();
     paths_.push_back(path);
 
     gguf_init_params p{true, nullptr};
@@ -69,7 +86,7 @@ void GgufModel::open(const std::string & path) {
 
     int64_t k = gguf_find_key(first, "split.count");
     int n_split = k >= 0 ? (int) gguf_get_val_u16(first, k) : 1;
-    if (n_split > 1) {
+    if (mode == OpenMode::kMulti && n_split > 1) {
         std::smatch m;
         static const std::regex re("^(.*)-(\\d{5})-of-(\\d{5})(\\.gguf)$");
         if (!std::regex_match(path, m, re)) throw std::runtime_error("split GGUF with unexpected name: " + path);
@@ -82,6 +99,32 @@ void GgufModel::open(const std::string & path) {
             paths_.push_back(sp);
             ctx_.push_back(c);
         }
+    }
+
+    if (mode == OpenMode::kMetadata) {
+        // Header only: fill every tensor's metadata from the one parsed context and
+        // stop. Nothing is mapped or bounds-checked, so a truncated payload (or a
+        // file still being downloaded) still yields complete metadata with data
+        // == nullptr. split_fused() is skipped: its aliases derive data pointers
+        // from the mapped tensor, which does not exist here.
+        gguf_context * c = first;
+        const size_t data_off = gguf_get_data_offset(c);
+        for (int64_t t = 0; t < gguf_get_n_tensors(c); ++t) {
+            TensorRef r;
+            r.name = gguf_get_tensor_name(c, t);
+            r.type = gguf_get_tensor_type(c, t);
+            const int64_t * ne = gguf_get_tensor_ne(c, t);
+            for (int d = 0; d < 4; ++d) r.ne[d] = ne[d];
+            r.n_dims = 1;
+            for (int d = 1; d < 4; ++d) if (ne[d] > 1) r.n_dims = d + 1;
+            r.nbytes = gguf_get_tensor_size(c, t);
+            r.shard = 0;
+            r.file_offset = data_off + gguf_get_tensor_offset(c, t);
+            r.data = nullptr;
+            index_[r.name] = tensors_.size();
+            tensors_.push_back(std::move(r));
+        }
+        return;
     }
 
     for (size_t s = 0; s < paths_.size(); ++s) {

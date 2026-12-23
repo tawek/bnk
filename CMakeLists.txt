@@ -38,6 +38,32 @@ set(BNK_CUDA_FLAGS -lineinfo --use_fast_math -Xptxas=-v -Wno-deprecated-gpu-targ
 set(BNK_CUDA_FLAGS_QUIET -lineinfo --use_fast_math -Wno-deprecated-gpu-targets
     --expt-relaxed-constexpr -diag-suppress=177,550)
 
+# Extensions are an OBJECT library (not folded into the bnk_core archive) so
+# their translation units are always linked into the final binary: each
+# extension TU self-registers via a static initializer, and archive
+# extraction would drop an unreferenced registration object.
+add_library(bnk_extensions OBJECT
+  extensions/extension_cli.cpp
+  extensions/nemosand/config.cpp
+  extensions/nemosand/bridge.cpp
+  extensions/nemosand/hash.cpp
+  extensions/nemosand/sidecar.cpp
+  extensions/nemosand/rna4219_adapter.cpp
+  extensions/nemosand/cleanroom_adapter.cpp
+  extensions/nemosand/ops.cu
+  extensions/nemosand/rna4219_ops.cu
+  extensions/nemosand/cleanroom_ops.cu
+  extensions/nemosand/extension.cpp)
+target_include_directories(bnk_extensions PUBLIC src extensions third_party/ggml/include third_party/ggml/src)
+target_compile_options(bnk_extensions PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:${BNK_CUDA_FLAGS_QUIET}>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wno-unused-function>)
+set_target_properties(bnk_extensions PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+# Same libraries bnk_core links: the extension objects reference them, and
+# their usage requirements (notably the CUDA toolkit -isystem include) are
+# part of the compile environment these TUs had inside bnk_core.
+target_link_libraries(bnk_extensions PUBLIC ggml ggml-base ggml-cpu CUDA::cudart CUDA::cublas CUDA::cuda_driver Threads::Threads)
+
 add_library(bnk_core STATIC
   src/core/gguf_model.cpp
   src/core/model.cpp
@@ -95,8 +121,12 @@ add_library(bnk_core STATIC
   src/muse/muse_dflash.cpp
   src/muse/muse_engine.cpp
 )
-target_include_directories(bnk_core PUBLIC src third_party/ggml/include third_party/ggml/src)
-target_link_libraries(bnk_core PUBLIC ggml ggml-base ggml-cpu CUDA::cudart CUDA::cublas CUDA::cuda_driver Threads::Threads)
+target_include_directories(bnk_core PUBLIC src extensions third_party/ggml/include third_party/ggml/src)
+# $<TARGET_OBJECTS:...> (not a plain PUBLIC bnk_extensions): linking an
+# OBJECT library to a STATIC library only archives its objects, and archive
+# extraction would drop the unreferenced registrar object at exe link time.
+# The genex in the link interface puts the objects on the final link line.
+target_link_libraries(bnk_core PUBLIC "$<TARGET_OBJECTS:bnk_extensions>" ggml ggml-base ggml-cpu CUDA::cudart CUDA::cublas CUDA::cuda_driver Threads::Threads)
 target_compile_options(bnk_core PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:${BNK_CUDA_FLAGS_QUIET}>
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native -Wall -Wno-unused-function>)
@@ -140,6 +170,36 @@ add_executable(test_chonk_vision tests/test_chonk_vision.cpp)
 target_link_libraries(test_chonk_vision PRIVATE bnk_core)
 add_executable(test_chonk tests/test_chonk.cpp)
 target_link_libraries(test_chonk PRIVATE bnk_core)
+add_executable(test_nemosand tests/test_nemosand.cpp)
+target_link_libraries(test_nemosand PRIVATE bnk_core)
+target_compile_definitions(test_nemosand PRIVATE NEMOSAND_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  set(NEMOSAND_FIXTURES
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-tiny-00001-of-00002.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-tiny-00002-of-00002.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-truncated.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-manifest.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-manifest-disabled.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-table.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-recipient.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-donor.gguf
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-meta.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-token-map.bin
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-kv.bin
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-gate.bin
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-cleanroom.safetensors
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-manifest-cleanroom.json
+    ${CMAKE_BINARY_DIR}/test-fixtures/nemosand/nemosand-manifest-kind.json)
+  add_custom_command(
+    OUTPUT ${NEMOSAND_FIXTURES}
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_nemosand_fixtures.py
+            ${CMAKE_BINARY_DIR}/test-fixtures/nemosand
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/make_nemosand_fixtures.py
+    COMMENT "Writing nemosand GGUF test fixtures")
+  add_custom_target(nemosand_fixtures DEPENDS ${NEMOSAND_FIXTURES})
+  add_dependencies(test_nemosand nemosand_fixtures)
+endif()
 add_executable(test_muse tests/test_muse.cpp)
 target_link_libraries(test_muse PRIVATE bnk_core)
 add_executable(bench_chonk tests/bench_chonk.cu)

@@ -2,9 +2,11 @@
 #include "chonk/chonk_cache.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 
 #include <cublas_v2.h>
@@ -45,6 +47,8 @@ int fork_min_env(int dflt) {
 }
 
 ChonkEngine::~ChonkEngine() {
+    // Clear extensions first so their buffers cannot outlive teardown.
+    extensions_.clear();
     if (mtp_.loaded()) mtp_.sync_async();
     drop_parked_all();
     for (const auto & s : spare_) unpin_host(s.p, s.cap);
@@ -178,6 +182,18 @@ size_t ChonkEngine::kv_bytes_mapped() const {
 
 void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
+    // Extensions parse/validate their own configuration first (an inactive
+    // extension is an exact no-op), before any weights load.
+    {
+        int ndev_est = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&ndev_est));
+        const int only_est = env_int("BNK_CHONK_BLOCKS", 0);
+        const int n_est = only_est > 0 ? 1 : (opt.gpus.empty() ? ndev_est : (int) opt.gpus.size());
+        const bool off_forced = opt.expert_cache_gib >= 0.0 || !opt.stage_cache_gib.empty() ||
+                                env_int("BNK_CHONK_OFFLOAD", 0) != 0;
+        ExtensionLoadCtx ectx{&path, &opt, n_est, 0, INT_MAX, off_forced};
+        for (auto & ext : extensions_) ext->on_load_estimated(ectx);
+    }
     gguf_.open(path);
     gguf_.prefetch();
     cfg_ = ChonkWeights::read_config(gguf_);
@@ -253,6 +269,13 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                 break;
             }
         }
+    }
+    // Extensions, phase 2: the actual stage count, the loaded block range
+    // (any stage of a multi-stage load may hold an anchor layer), and
+    // effective (including VRAM-detected) offload, before any weights load.
+    {
+        ExtensionLoadCtx ectx{&path, &opt, n, bounds.front(), bounds.back(), offload_};
+        for (auto & ext : extensions_) ext->on_load_stages(ectx);
     }
     if (offload_) {
         graphs_on_ = false;
@@ -606,6 +629,15 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     }
     select(0);
 
+    // 7. Registered extensions build their state last (after stages/slots), each on
+    // the device of the stage holding its anchor layer.
+    for (auto & ext : extensions_) {
+        const int adev = extension_anchor_device(ext->anchor_layer());
+        ExtensionReadyCtx rctx{adev, std::max(chunk_, kChonkWin), graphs_on_, opt.verbose};
+        ext->on_load_ready(rctx);
+        ext->finish_install(cfg_, rctx.reserve_rows, graphs_on_, adev);
+    }
+
     if (opt.verbose) {
         for (const auto & sp : stages_) {
             DeviceScope ds(sp->dev);
@@ -619,6 +651,158 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
                 chunk_, graphs_on_ ? "on" : "off",
                 offload_ ? ", hybrid MXFP4 offload" : "");
     }
+}
+
+// ------------------------------------------------------------------------------------------------ registered extensions
+bool ChonkEngine::any_extension_active() const {
+    for (const auto & ext : extensions_)
+        if (ext->active()) return true;
+    return false;
+}
+
+bool ChonkEngine::extension_anchor_on_stage(int si) const {
+    if (si < 0 || si >= (int) stages_.size()) return false;
+    for (const auto & ext : extensions_) {
+        const int layer = ext->anchor_layer();
+        if (layer >= stages_[si]->W.b0 && layer < stages_[si]->W.b1) return true;
+    }
+    return false;
+}
+
+int ChonkEngine::extension_anchor_device(int layer) const {
+    if (stages_.empty()) return 0;
+    for (const auto & sp : stages_)
+        if (layer >= sp->W.b0 && layer < sp->W.b1) return sp->dev;
+    return stages_[0]->dev;
+}
+
+void ChonkEngine::extensions_prepare_spans(const std::vector<ExtensionSpan> & spans) {
+    for (auto & ext : extensions_) ext->prepare(spans);
+}
+
+void ChonkEngine::extensions_prefetch(const std::vector<ExtensionSpan> & spans) {
+    for (auto & ext : extensions_) ext->prefetch(spans);
+}
+
+void ChonkEngine::extensions_prepare_window(int slot, const int32_t * tokens, int T, int pos0) {
+    if (!any_extension_active()) return;
+    if (slot < 0 || slot >= (int) convs_.size())
+        throw std::runtime_error("extension prepare: bad slot " + std::to_string(slot));
+    ConvSlot & cs = *convs_[slot];
+    ExtensionSpan span;
+    span.slot = slot;
+    span.tokens = tokens;
+    span.T = T;
+    span.pos0 = pos0;
+    // pos0 may lag history.size() when the window's tokens were already
+    // appended to the history (lookahead stage-1 replay): contexts then come
+    // from the history prefix [0, pos0) plus tokens. pos0 beyond the history
+    // is the pipelined-prefill case, which passes its running prefix through
+    // extensions_prepare_spans instead.
+    if (pos0 == (int) cs.history.size()) {
+        span.history = &cs.history;
+        extensions_prepare_spans({span});
+    } else if (pos0 >= 0 && pos0 < (int) cs.history.size()) {
+        std::vector<int32_t> prefix(cs.history.begin(), cs.history.begin() + pos0);
+        span.history = &prefix;
+        extensions_prepare_spans({span});
+    } else {
+        throw std::runtime_error("extension prepare: pos0=" + std::to_string(pos0) +
+                                 " does not match history size " + std::to_string(cs.history.size()));
+    }
+}
+
+void ChonkEngine::extensions_prepare_batch(std::vector<ExtensionSpan> spans) {
+    if (!any_extension_active()) return;
+    for (auto & span : spans) {
+        if (span.slot < 0 || span.slot >= (int) convs_.size())
+            throw std::runtime_error("extension prepare_batch: bad slot " + std::to_string(span.slot));
+        ConvSlot & cs = *convs_[span.slot];
+        if (span.pos0 != (int) cs.history.size())
+            throw std::runtime_error("extension prepare_batch: pos0=" + std::to_string(span.pos0) +
+                                     " does not match history size " + std::to_string(cs.history.size()) +
+                                     " for slot " + std::to_string(span.slot));
+        span.history = &cs.history;
+    }
+    extensions_prepare_spans(spans);
+}
+
+void ChonkEngine::extensions_invalidate() {
+    for (auto & ext : extensions_) ext->invalidate();
+}
+
+void ChonkEngine::run_before_block_hooks(Stage & s, int bi, int T) {
+    bool any = false;
+    for (const auto & ext : extensions_)
+        if (ext->anchor_layer() == bi) any = true;
+    if (!any) return;
+    if (block_hook_trace) block_hook_trace("flush_write");
+    flush_write(s, T);
+    ExtensionBlockCtx ctx{bi, T, s.S_cur, s.st, s.dev, [this, &s](const QMat & W, const float * x, int64_t ldx,
+                                                                  int n, float * y, int64_t ldy) {
+                                                            mm_f32(s, W, x, ldx, n, y, ldy);
+                                                        }};
+    for (auto & ext : extensions_) {
+        if (ext->anchor_layer() != bi) continue;
+        if (block_hook_trace) block_hook_trace("extension");
+        ext->before_block(ctx);
+    }
+    if (block_hook_trace) block_hook_trace("block");
+}
+
+void ChonkEngine::test_install_extension(std::unique_ptr<ChonkExtension> ext) {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    ChonkExtension * raw = ext.get();
+    extensions_.push_back(std::move(ext));
+    raw->finish_install(cfg_, std::max(chunk_, kChonkWin), graphs_on_, dev);
+}
+
+void ChonkEngine::test_seed_history(int slot, std::vector<int32_t> history) {
+    while ((int) convs_.size() <= slot) convs_.push_back(std::make_unique<ConvSlot>());
+    // Mirror a loaded slot (load() sizes the snapshot ring): checkpoint() and
+    // friends index cs.ckpts unconditionally.
+    convs_[slot]->ckpts.resize(kCkpts);
+    convs_[slot]->history = std::move(history);
+}
+
+std::vector<float> ChonkEngine::extension_test_hook(int T, int E, const std::vector<float> & S0, const WideWr * wr,
+                                                    const std::vector<float> & u, bool * pend_cleared) {
+    int layer = -1;
+    for (const auto & ext : extensions_)
+        if (ext->active()) {
+            layer = ext->anchor_layer();
+            break;
+        }
+    if (layer < 0) throw std::runtime_error("extension test hook: requires an active extension");
+    if (T < 1 || (int) S0.size() != T * kChonkStreams * E)
+        throw std::runtime_error("extension test hook: S0 size mismatch");
+    if (wr && (int) u.size() != T * E) throw std::runtime_error("extension test hook: pending write size mismatch");
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    DeviceScope ds(dev);
+    Stage s;
+    s.dev = dev;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&s.st, cudaStreamNonBlocking));
+    s.S_buf[0].alloc(S0.size());
+    s.S_cur = s.S_buf[0].p;
+    CUDA_CHECK(cudaMemcpyAsync(s.S_cur, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice, s.st));
+    DevBuf<float> udev;
+    if (wr) {
+        udev.alloc(u.size());
+        CUDA_CHECK(cudaMemcpyAsync(udev.p, u.data(), u.size() * sizeof(float), cudaMemcpyHostToDevice, s.st));
+        s.pend_wr = wr;
+        s.pend_u = udev.p;
+        s.pend_u2 = nullptr;
+    }
+    run_before_block_hooks(s, layer, T);
+    if (pend_cleared) *pend_cleared = (s.pend_wr == nullptr);
+    std::vector<float> out(S0.size());
+    CUDA_CHECK(cudaMemcpyAsync(out.data(), s.S_cur, out.size() * sizeof(float), cudaMemcpyDeviceToHost, s.st));
+    CUDA_CHECK(cudaStreamSynchronize(s.st));
+    // Deliberately leaked (test seam only): the extension synchronizes its last
+    // gather stream inside the next prepare(), so the stream must outlive this call.
+    return out;
 }
 
 // ------------------------------------------------------------------------------------------------ elastic KV & state
@@ -714,6 +898,7 @@ void ChonkEngine::select(int slot) {
 }
 
 void ChonkEngine::reset() {
+    extensions_invalidate();  // the history this window was built from is going away
     ConvSlot & cs = *convs_[cur_slot_];
     if (mtp_.loaded()) mtp_.reset();
     cs.mtp_pending_cell = -1;
@@ -816,6 +1001,7 @@ int ChonkEngine::rollback(int max_pos) {
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
     const int p = k.pos;
+    extensions_invalidate();  // contexts rebuild from the truncated history on the next prepare
     cs.history.resize(p);
     cs.pending_T = 0;
     cs.mtp_pending_cell = k.mtp_cell;
@@ -837,7 +1023,9 @@ int ChonkEngine::reusable(const std::vector<int32_t> & prompt) const {
     return reuse_of(cs.history, cs.ckpts, prompt);
 }
 
-bool ChonkEngine::can_fork() const { return fork_min_env(fork_min_) > 0; }
+bool ChonkEngine::can_fork() const {
+    return fork_min_env(fork_min_) > 0;
+}
 
 // ------------------------------------------------------------------------------------------------ parking & forking
 void ChonkEngine::each_stage_ctx(size_t si, int slot, int cells, const std::function<void(void *, size_t)> & fn) const {
@@ -1071,6 +1259,7 @@ void ChonkEngine::restore_parked(uint64_t id) {
         DeviceScope ds(sp->dev);
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+    extensions_invalidate();  // contexts rebuild from the restored history on the next prepare
     cs.history = std::move(p.history);
     cs.mtp_pending_cell = p.mtp_cell;
     cs.pending_T = 0;
@@ -1140,6 +1329,7 @@ void ChonkEngine::fork_parked(uint64_t id, int pos) {
         DeviceScope ds(sp->dev);
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+    extensions_invalidate();
     cs.history.assign(p.history.begin(), p.history.begin() + pos);
     cs.mtp_pending_cell = c->mtp_cell;
     cs.pending_T = 0;
@@ -1211,6 +1401,7 @@ void ChonkEngine::fork_slot(int src, int pos) {
         DeviceScope ds(sp->dev);
         CUDA_CHECK(cudaStreamSynchronize(sp->st));
     }
+    extensions_invalidate();
     cs.history.assign(qs.history.begin(), qs.history.begin() + pos);
     cs.mtp_pending_cell = c->mtp_cell;
     cs.pending_T = 0;
@@ -1886,6 +2077,10 @@ void ChonkEngine::block_batch(Stage & s, int bi, const std::vector<WinSpan> & sp
         s.act.T = T_tot; s.act.cols = s.act.cols_pad = E;
         s.act_sc.T = T_tot; s.act_sc.cols = s.act_sc.cols_pad = E;
     }
+    // At an extension's anchor layer, flush the previous block's pending write
+    // over all T_tot batched rows, run the anchored extensions, and only then
+    // let the block body read the residual (the prepared window spans every slot).
+    run_before_block_hooks(s, bi, T_tot);
     if (B.ffn == 'E') {
         chonk_wide(s.S_cur, T_tot, E, s.pend_wr, s.pend_u, s.pend_u2,
                    B.attn_rd, B.attn_norm, s.h,
@@ -2147,6 +2342,8 @@ void ChonkEngine::enqueue_stage(size_t si, int slot, int T, int pos0, int buf, b
     Stage & s = *stages_[si];
     SlotState & sl = *s.slots[slot];
     DeviceScope ds(s.dev);
+    // Multi-stage: only the stage holding an extension's anchor layer runs
+    // the hook below; the others pass the residual through untouched.
     s.S_cur = s.S_buf[buf].p;
     if (T <= kMaxGemvRows) {
         s.act.h = T >= 4 ? s.acth.p : nullptr;
@@ -2175,6 +2372,10 @@ void ChonkEngine::enqueue_stage(size_t si, int slot, int T, int pos0, int buf, b
         }
     }
     for (int b = s.W.b0; b < s.W.b1; ++b) {
+        // At an extension's anchor layer, flush the previous block's pending
+        // write, run the anchored extensions on the residual, and only then
+        // let block() read it.
+        run_before_block_hooks(s, b, T);
         block(s, sl, b, T, pos0, buf, commit_all, graph_mode, dsa_active, gdp_override);
         if (dump_streams) {
             flush_write(s, T);
@@ -2300,12 +2501,18 @@ void ChonkEngine::run(const int32_t * tokens, int T, bool with_head, bool commit
     if (pos0 + T > opt_.max_ctx) throw std::runtime_error("nemochonk: context full");
     ensure_ctx(slot, pos0 + T + kChonkWin);
     bool imgs = false;
-    for (int t = 0; t < T; ++t) {
-        imgs |= is_image_id(tokens[t]);
-        h_tok_[0][t] = is_image_id(tokens[t]) ? 0 : tokens[t];
-    }
+    for (int t = 0; t < T; ++t) imgs |= is_image_id(tokens[t]);
+    if (imgs && !images())
+        throw std::runtime_error("nemochonk: an image in the prompt, but no vision encoder (mmproj)");
+    // Stage this window exactly once for the extensions, before any stage
+    // executes (the history is appended at the end of this call, as usual).
+    // This also covers feed_mtp windows and runs before the graph branch
+    // below, whose captured launches replay against the staged rows. It runs
+    // after every check above that can throw, so a rejected window never
+    // leaves a prepared window stranded.
+    extensions_prepare_window(slot, tokens, T, pos0);
+    for (int t = 0; t < T; ++t) h_tok_[0][t] = is_image_id(tokens[t]) ? 0 : tokens[t];
     if (imgs) {
-        if (!images()) throw std::runtime_error("nemochonk: an image in the prompt, but no vision encoder (mmproj)");
         seq_.assign(cs.history.begin(), cs.history.end());
         seq_.insert(seq_.end(), tokens, tokens + T);
     }
@@ -2413,6 +2620,11 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
         int c_idx = 0;
         size_t slot_end[2] = {0, 0};
         int pm_n[2] = {0, 0}, pm_pos[2] = {0, 0};
+        // Extension chunks prepare against history + this prompt's earlier
+        // chunks (the slot history only grows at the end of prefill), so the
+        // running prefix is maintained alongside the pipe loop.
+        std::vector<int32_t> pipe_hist;
+        if (any_extension_active()) pipe_hist = cs_slot.history;
         int first_cs = cs;
         if (total >= (size_t) (2 * cs) && cs >= 1024) {
             const int rem = (int) (total % (size_t) cs);
@@ -2449,6 +2661,10 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
                 DeviceScope ds0(s0.dev);
                 CUDA_CHECK(cudaStreamWaitEvent(s0.st, s1.copied[buf], 0));
             }
+            if (any_extension_active()) {
+                extensions_prepare_spans({ExtensionSpan{slot, &pipe_hist, tokens.data() + i, n, pos0}});
+                pipe_hist.insert(pipe_hist.end(), tokens.begin() + (long) i, tokens.begin() + (long) (i + n));
+            }
             enqueue_stage(0, slot, n, pos0, buf, false, true, chunk_imgs, false, dsa_active, false, true, false, false,
                           mtp_emb);
             // Dedicated P2P DMA copy stream on GPU 1: overlaps S_cur (and emb_buf only if MTP is on GPU 1) with compute!
@@ -2469,6 +2685,14 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
             {
                 DeviceScope ds1(s1.dev);
                 CUDA_CHECK(cudaEventRecord(s1.chunk_done[buf], s1.st));
+            }
+            // Do the next chunk's extension preparation (and its table
+            // reads) now, while this chunk executes: the stash makes the
+            // matching prepare() next iteration a pure copy. After the
+            // enqueues above, so this CPU work can never bubble the GPU.
+            if (any_extension_active() && i + n < total) {
+                const int n_next = (int) std::min<size_t>((size_t) chunk_, total - (i + n));
+                extensions_prefetch({ExtensionSpan{slot, &pipe_hist, tokens.data() + i + n, n_next, pos0 + n}});
             }
             slot_end[buf] = i + n;
             pm_n[buf] = n;
@@ -2506,6 +2730,15 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
         select(slot);
         const int n = (int) std::min<size_t>(chunk_, total - i);
         const bool need_head = (i + n >= total) || (bool) logits_hook;
+        // Prepare the next chunk's extension work now; run() below consumes
+        // the stash for it on the next iteration.
+        if (any_extension_active() && i + n < total) {
+            const int n_next = (int) std::min<size_t>((size_t) chunk_, total - (i + n));
+            std::vector<int32_t> prefix = cs_slot.history;
+            prefix.insert(prefix.end(), tokens.begin() + (long) i, tokens.begin() + (long) (i + n));
+            extensions_prefetch(
+                {ExtensionSpan{slot, &prefix, tokens.data() + i + n, n_next, (int) prefix.size()}});
+        }
         run(tokens.data() + i, n, need_head, true, mtp_.loaded());
         if (on_prefill_progress) on_prefill_progress(i + n, total);
     }
@@ -2513,6 +2746,11 @@ void ChonkEngine::prefill(const std::vector<int32_t> & tokens) {
 }
 
 void ChonkEngine::forward(const int32_t * tokens, int T, bool commit_all) {
+    // Multi-token windows and partial commits (commit_all=false) are fine with
+    // extensions: prepare uses the tokens passed to run() (drafted tokens
+    // included), history grows by append in run(), and a later partial commit
+    // or speculation discard truncates it and invalidates the prepared state,
+    // so the next prepare rebuilds from the truncated history.
     ConvSlot & cs = *convs_[cur_slot_];
     if (cs.pending_T) throw std::runtime_error("nemochonk: forward with a verify window pending");
     if (T > kChonkWin) throw std::runtime_error("nemochonk: windows of at most 16 rows");
@@ -2550,6 +2788,18 @@ void ChonkEngine::forward_batch(const std::vector<BatchWin> & wins) {
         T_tot += w.T;
     }
     if (T_tot < 1 || T_tot > kChonkWin) throw std::runtime_error("nemochonk: forward_batch exceeds kChonkWin rows");
+    // Prepare every span against its own slot's history (histories grow only
+    // after all stages below), concatenated in span order, once with T_tot
+    // items. The hook in block_batch consumes it at the anchor layer over the
+    // concatenated rows. (A single window routes to forward()/run() above and
+    // prepares there.) The helper no-ops when no extension is active.
+    {
+        std::vector<ExtensionSpan> espans;
+        espans.reserve(wins.size());
+        for (size_t i = 0; i < wins.size(); ++i)
+            espans.push_back(ExtensionSpan{wins[i].slot, nullptr, wins[i].tokens, wins[i].T, spans[i].pos0});
+        extensions_prepare_batch(std::move(espans));
+    }
     for (size_t si = 0; si < stages_.size(); ++si)
         enqueue_stage_batch(si, spans, T_tot, 0, true, true, false);
     {
@@ -2618,6 +2868,20 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
     }
     if (T1 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe second exceeds kChonkWin");
 
+    // A window is prepared against the lane that will execute the anchor
+    // layer. Layer in stage 0: prepare `first` before its launch. Layer in
+    // stage 1: `first` prepares on the NEXT call, when it is the `second`
+    // lane (its tokens/history are unchanged until then); prepare `second`
+    // below before the stage-1 launch instead. One prepared window is ever
+    // outstanding, matching the single extension staging buffer.
+    if (!first.empty() && extension_anchor_on_stage(0)) {
+        std::vector<ExtensionSpan> espans;
+        espans.reserve(first.size());
+        for (size_t i = 0; i < first.size(); ++i)
+            espans.push_back(ExtensionSpan{first[i].slot, nullptr, first[i].tokens, first[i].T, sp0[i].pos0});
+        extensions_prepare_batch(std::move(espans));
+    }
+
     // Launch Stage 0 on GPU 0 (asynchronously!)
     if (!first.empty()) {
         DeviceScope ds0(s0.dev);
@@ -2643,6 +2907,14 @@ void ChonkEngine::forward_pipe(const std::vector<BatchWin> & first, int first_la
         } else {
             enqueue_stage_batch(0, sp0, T0, first_lane, false, false, true);
         }
+    }
+
+    if (!second.empty() && extension_anchor_on_stage(1)) {
+        std::vector<ExtensionSpan> espans;
+        espans.reserve(second.size());
+        for (size_t i = 0; i < second.size(); ++i)
+            espans.push_back(ExtensionSpan{second[i].slot, nullptr, second[i].tokens, second[i].T, sp1[i].pos0});
+        extensions_prepare_batch(std::move(espans));
     }
 
     // Launch Stage 1 on GPU 1 CONCURRENTLY with GPU 0!
@@ -2731,6 +3003,17 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
         T1 += w.T;
     }
     if (T1 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe_overlap second exceeds kChonkWin");
+    // As in forward_pipe, prepare the lane executing the anchor layer --
+    // here `second` (stage 1) launches first, so a stage-1 layer prepares
+    // before this launch; a stage-0 layer prepares `first` below, after
+    // build_first() has produced its tokens.
+    if (!second.empty() && extension_anchor_on_stage(1)) {
+        std::vector<ExtensionSpan> espans;
+        espans.reserve(second.size());
+        for (size_t i = 0; i < second.size(); ++i)
+            espans.push_back(ExtensionSpan{second[i].slot, nullptr, second[i].tokens, second[i].T, sp1[i].pos0});
+        extensions_prepare_batch(std::move(espans));
+    }
     {
         DeviceScope ds1(s1.dev);
         if (second.size() == 1 && graphs_on_ && !dump_streams) {
@@ -2777,6 +3060,13 @@ void ChonkEngine::forward_pipe_overlap(const std::function<std::vector<BatchWin>
     }
     if (T0 > kChonkWin) throw std::runtime_error("nemochonk: forward_pipe_overlap first exceeds kChonkWin");
     if (first.size() == 1) h_tok_[first_lane][chunk_] = sp0[0].pos0;
+    if (!first.empty() && extension_anchor_on_stage(0)) {
+        std::vector<ExtensionSpan> espans;
+        espans.reserve(first.size());
+        for (size_t i = 0; i < first.size(); ++i)
+            espans.push_back(ExtensionSpan{first[i].slot, nullptr, first[i].tokens, first[i].T, sp0[i].pos0});
+        extensions_prepare_batch(std::move(espans));
+    }
     if (!first.empty()) {
         DeviceScope ds0(s0.dev);
         if (first.size() == 1 && graphs_on_ && !dump_streams) {
@@ -2855,11 +3145,24 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
     const bool dsa_active = P + T > cfg_.idx_topk;
     const double t0 = now_ms();
     cs.row0 = 0;
+    // Prepare the window against whichever lane executes the anchor layer.
+    // Stage-0 layer: W prepares before step 1 (its stage 0), and the
+    // speculative W' prepares before step 3 (its stage 0 into the shadow) --
+    // W's history append in step 1 makes W' a normal pos0==size prepare. A
+    // stage0_done W was already prepared as W' last round. Stage-1 layer: W
+    // prepares before step 2 (its stage 1; W's tokens are in history by then,
+    // so prepare builds contexts from the [0, P) prefix), and W' needs
+    // nothing (its stage 0 never reaches the layer; on confirm it prepares as
+    // W in the next call). Discards truncate history and invalidate, so the
+    // next prepare rebuilds.
+    const bool anchor0 = extension_anchor_on_stage(0);
+    const bool anchor1 = extension_anchor_on_stage(1);
 
     // 1. Launch Stage 0 on W if not already pre-computed by the prior round's speculation
     if (!stage0_done) {
         for (int t = 0; t < T; ++t) h_tok_[lane][t] = is_image_id(win.tokens[t]) ? 0 : win.tokens[t];
         h_tok_[lane][chunk_] = P;
+        if (anchor0) extensions_prepare_window(win.slot, win.tokens, T, P);
         DeviceScope ds0(s0.dev);
         if (graphs_on_) {
             cudaGraphExec_t & g = cs.s0_graphs[lane][T][dsa_active ? 1 : 0][win.commit_all ? 1 : 0];
@@ -2883,6 +3186,7 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
     }
 
     // 2. Launch Stage 1 on W asynchronously on GPU 1 (waits on s0.done[lane]!)
+    if (anchor1) extensions_prepare_window(win.slot, win.tokens, T, P);
     {
         DeviceScope ds1(s1.dev);
         CUDA_CHECK(cudaStreamWaitEvent(s1.st, s0.done[lane], 0));
@@ -2914,6 +3218,7 @@ void ChonkEngine::forward_lookahead(const BatchWin & win, int lane, const std::f
         const bool spec_dsa = spec_pos0 + nspec > cfg_.idx_topk;
         for (int t = 0; t < nspec; ++t) h_tok_[slane][t] = is_image_id(spec[t]) ? 0 : spec[t];
         h_tok_[slane][chunk_] = spec_pos0;
+        if (anchor0) extensions_prepare_window(win.slot, spec.data(), nspec, spec_pos0);
         DeviceScope ds0(s0.dev);
         SlotState & sl = *s0.slots[win.slot];
         SlotState & sh = *s0.spec_state;
@@ -3008,6 +3313,7 @@ void ChonkEngine::spec_discard() {
         DeviceScope ds0(s0.dev);
         CUDA_CHECK(cudaStreamSynchronize(s0.st));
     }
+    extensions_invalidate();  // the speculative window's contexts are gone with its history tail
     cs.history.resize(cs.history.size() - cs.spec_T);
     cs.spec_T = 0;
     cs.spec_lane = -1;
@@ -3055,6 +3361,7 @@ void ChonkEngine::commit(int cnt) {
             CUDA_CHECK(cudaStreamWaitEvent(stages_[0]->st, sp.done[1], 0));
         }
     }
+    extensions_invalidate();  // history shrank: the next prepare rebuilds contexts from it
     cs.history.resize(cs.history.size() - (T - cnt));
 }
 
