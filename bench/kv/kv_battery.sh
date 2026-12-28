@@ -115,7 +115,7 @@ row() {
     if [[ "$kv" == "$REF" ]]; then REF_ACC="$a"; REF_DRF="$d"; fi
     if [[ -n "$missing" ]]; then
       verdict="BROKEN (no ${missing// /,})"
-    elif [[ "$kv" != "$REF" && -n "$REF_ACC" && "$a" -gt 0 && "$d" -gt 0 && "$REF_DRF" -gt 0 ]]; then
+    elif [[ "$kv" != "$REF" && -n "${REF_ACC:-}" && "$a" -gt 0 && "$d" -gt 0 && "${REF_DRF:-0}" -gt 0 ]]; then
       delta=$(awk -v a="$a" -v d="$d" -v ra="$REF_ACC" -v rd="$REF_DRF" \
         'BEGIN{v=100*a/d-100*ra/rd; if(v<0)v=-v; printf "%.1f", v}')
       if awk -v x="$delta" 'BEGIN{exit !(x>10)}'; then
@@ -130,6 +130,7 @@ row() {
   printf "%-8s %10s %14s  %s\n" "$kv" "$tpr" "$acc" "$verdict"
 }
 {
+  REF_ACC=""; REF_DRF=""   # the reference's own summary may be missing; keep set -u from killing the table
   printf "%-8s %10s %14s  %s\n" mode tok/round "accepted%" verdict
   for kv in $TYPES; do
     row "$kv" || printf "%-8s %10s %14s  %s\n" "$kv" "-" "-" "BROKEN (checker error)"
