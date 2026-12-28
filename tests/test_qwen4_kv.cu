@@ -238,11 +238,14 @@ struct BnkvHarness {
     half * host_v = nullptr;
     size_t kqh_bytes = 0, vqh_bytes = 0, qh_guard_bytes = 0;
 
-    BnkvHarness(int kv_m, int T, int H, int Hkv, int D, int max_ctx, size_t qh_guard = 0) {
+    BnkvHarness(int kv_m, int T, int H, int Hkv, int D, int max_ctx, size_t qh_guard = 0, int cold_sets = 0) {
         const bool zh = kv_m == 5 || kv_m == 6;
         lb.format = bnkv_mode_format(kv_m);
-        lb.cache_cold_sets = bnkv_mode_cold_sets(kv_m);
-        lb.cache_cap = bnkv_mode_cache_cap(kv_m);
+        // cold_sets > 0 forces a smaller cold LRU (anchors the cold-refinement regime per arm;
+        // the production helper caches BNK_BNKV_ULTRA_SETS in a static, so a mid-run setenv
+        // could not do this).
+        lb.cache_cold_sets = cold_sets > 0 ? cold_sets : bnkv_mode_cold_sets(kv_m);
+        lb.cache_cap = cold_sets > 0 ? kBnkvCacheBase + cold_sets * kBnkvCacheWays : bnkv_mode_cache_cap(kv_m);
         const size_t kq_b = (size_t) max_ctx * bnkv_mode_k_row_bytes(kv_m, Hkv, D);
         const size_t vq_b = (size_t) max_ctx * bnkv_mode_v_row_bytes(kv_m, Hkv, D);
         const size_t kqh_b = (size_t) max_ctx * bnkv_mode_kqh_row_bytes(kv_m, Hkv, D);
@@ -272,7 +275,13 @@ struct BnkvHarness {
         v_sc.alloc(sc_b / sizeof(half));
         mu_k.alloc((size_t) (zh ? 2 : 1) * Hkv * D);
         mu_v.alloc((size_t) (zh ? 2 : 1) * Hkv * D);
-        const size_t cache_h = bnkv_mode_cache_halves(kv_m, Hkv, D);
+        const size_t cache_h = cold_sets == 0 ? bnkv_mode_cache_halves(kv_m, Hkv, D)
+            : (kv_m == 4 || kv_m == 7)
+              ? (bnkv_align256_h((size_t) kBnkvCacheBase * Hkv * D * sizeof(half))
+                 + bnkv_align256_h((size_t) cold_sets * kBnkvCacheWays * Hkv * D * sizeof(int8_t))
+                 + bnkv_align256_h((size_t) cold_sets * kBnkvCacheWays * Hkv * sizeof(half))
+                 + sizeof(half) - 1) / sizeof(half)
+              : (size_t) Hkv * lb.cache_cap * D;
         cache_k.alloc(cache_h);
         cache_v.alloc(cache_h);
         tag.alloc((size_t) Hkv * lb.cache_cap);
@@ -307,11 +316,14 @@ struct BnkvHarness {
 };
 
 // Prefill rows [0,N) (chunk-0 FP32 calibration + store, mean frozen at 512), store T decode rows
-// at [N,N+T), then bnkv_sparse_decode at pos0=N against the FP32 reference on the same sel.
+// at [N,N+T), then bnkv_sparse_decode (bnkv_attn_decode when dense) at pos0=N against the FP32
+// reference on the same sel (dense: n_sel=0 rows, the reference attends the full [0,pos0+t+1)).
+// cold_sets > 0 shrinks the harness cold LRU (forces the cold-refinement regime).
 bool bnkv_sparse_case(const std::string & name, const char * mode, int kv_m, int N, int T,
-                      int n_rot, int hkv, bool has_tail, double rel_gate, double cos_gate) {
+                      int n_rot, int hkv, bool has_tail, double rel_gate, double cos_gate,
+                      bool dense = false, int cold_sets = 0) {
     const int nfz = kBnkvMeanWarmup;  // exact FP32 calibration window [16,512) of the prefill chunk
-    BnkvHarness h(kv_m, T, H, hkv, D, N + T);
+    BnkvHarness h(kv_m, T, H, hkv, D, N + T, 0, cold_sets);
     DevBuf<float> k, v, qfull_pf, q_pf, qfull_d, q_d, norm, out, ref;
     DevBuf<int32_t> sel, n_sel;
     DevBuf<int> zero, pos_mid, pos_dec;
@@ -357,10 +369,16 @@ bool bnkv_sparse_case(const std::string & name, const char * mode, int kv_m, int
     attn_prep_bnkv(qfull_d.p, k.p + (size_t) N * hkv * D, norm.p, norm.p, q_d.p, T, H, hkv, D, n_rot,
                    sh.rope_base, pos_dec.p, sh.eps, nullptr);
     bnkv_store_kv(k.p + (size_t) N * hkv * D, v.p + (size_t) N * hkv * D, h.lb, T, hkv, D, nullptr, N, nullptr);
-    selection(sel, n_sel, N, T, 7, !has_tail);
-    bnkv_sparse_decode(q_d.p, h.lb, qfull_d.p, sel.p, n_sel.p, out.p, T, H, hkv, D, sh.ratio,
-                       sh.top_blocks, has_tail, nullptr, N, scale, h.sc, nullptr,
-                       BnkvBias{nullptr, 0, false, 0, true});
+    if (dense) {
+        upload(n_sel, std::vector<int32_t>(T, 0));  // n_sel=0: the dense row attends all keys
+        bnkv_attn_decode(q_d.p, h.lb, qfull_d.p, out.p, T, H, hkv, D, nullptr, N, scale, h.sc,
+                         nullptr, nullptr, 0, BnkvBias{nullptr, 0, false, 0, true});
+    } else {
+        selection(sel, n_sel, N, T, 7, !has_tail);
+        bnkv_sparse_decode(q_d.p, h.lb, qfull_d.p, sel.p, n_sel.p, out.p, T, H, hkv, D, sh.ratio,
+                           sh.top_blocks, has_tail, nullptr, N, scale, h.sc, nullptr,
+                           BnkvBias{nullptr, 0, false, 0, true});
+    }
     CUDA_CHECK(cudaGetLastError());
     // The FP32 reference consumes the same normed/rotated q and k (rotated in place above) and sel.
     reference_k<<<T * H, 32>>>(q_d.p, k.p, v.p, qfull_d.p, sel.p, n_sel.p, N, ref.p, H, hkv,
@@ -873,6 +891,8 @@ struct SparseArm {
     int N, T, n_rot, hkv;
     bool tail;
     const char * suffix;
+    bool dense = false;      // bnkv_attn_decode (the BNK_NO_QSA dense chain) instead of sparse
+    int cold_sets = 0;       // harness cold-LRU sets (0 = mode default)
 };
 }  // namespace
 
@@ -916,7 +936,9 @@ int main(int argc, char ** argv) {
     //   +-1e-4 run drift) — identical on the TC G=8 path (probes: forced-cold n8192-T1
     //   0.0201 G=12 vs 0.0207 hkv3; fully-refined cold 0.0044 vs 0.0047), so this is the mode's
     //   designed approximation, not the Hkv=2 geometry. Gates 1.3x the floor (T5 drifted
-    //   0.0823..0.0829 across runs; the pre-Task-4 relL2~1.05 on the same arm was corruption).
+    //   relL2 0.0823..0.0829 / cos 0.99656..0.99665 across runs; the pre-Task-4 relL2~1.05
+    //   on the same arm was corruption). The sparse-bnkv-n8192-T1-coldcache pair runs the
+    //   cold-fetch route at n8192 with a 2048-set LRU (miss ~1988), in-suite.
     // - *-nrot256 E8 arms: full-width RoPE changes the quantized cell content above the
     //   n_rot=64 floor; gate 1.3x their own observed values.
     const struct { const char * arm; double rel; double cos; } arm_gates[] = {
@@ -924,6 +946,11 @@ int main(int argc, char ** argv) {
         {"sparse-bnkv-n65536-T5", 0.108, 0.996},
         {"sparse-bnkv6-n8192-T1-nrot256", 0.0312, 0.},
         {"sparse-bnkv5-n8192-T1-nrot256", 0.0534, 0.},
+        // Forced-cold n8192 pair: 1.3x the measured floors (G=12 0.00137, TC G=8 0.00181 at equal
+        // ~1988-key miss load; cos 0.99999906 / 0.99999836). dense-n1024 pair: warm cache-resident
+        // dense decode, measured 0.00110 / 0.00105, mode default gates (0.003).
+        {"sparse-bnkv-n8192-T1-coldcache", 0.0018, 0.999},
+        {"sparse-bnkv-n8192-T1-coldcache-hkv3", 0.0024, 0.999},
         // pf-stage-<mode>-planes: the tile comes out of the compressed planes with NO exact
         // current-chunk hook (the engine's multi-chunk case: keys of an EARLIER chunk), and the
         // staged reader has no refinement pass, so every one of the 512 selected keys is the
@@ -947,10 +974,24 @@ int main(int argc, char ** argv) {
         arms.push_back({g.kv_m, g.mode, 8192, 1, 256, 2, true, "-nrot256"});
         arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 3, true, "-hkv3"});
         arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 2, false, "-notail"});
+        // Forced-cold n8192 pair (bnkv only): a 2048-set cold LRU (8320 slots) cannot retain the
+        // 8193 stored rows, so ~1988 of the 2049 selected keys per KV head land on the cold
+        // fetch-refine path (probe: miss=1988 at this geometry) — the cold-refinement route the
+        // cache-resident default arms never exercise — G=12 scalar and TC G=8 side by side.
+        // Floors match the warm arms (0.001373 G=12 vs 0.001439 TC at equal miss load): fetch
+        // reconstruct is exact, so this pair guards the cold path against coarse-only regressions.
+        if (g.kv_m == 4) {
+            arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 2, true, "-coldcache", false, 2048});
+            arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 3, true, "-coldcache-hkv3", false, 2048});
+            // Dense-chain G=12 (bnkv_attn_decode, GB=6 x HS=2): full-context n1024 (n_sel=0),
+            // covering the BNK_NO_QSA dense path no sparse arm reaches; hkv3 companion (GB=8).
+            arms.push_back({g.kv_m, g.mode, 1024, 1, sh.n_rot, 2, true, "", true});
+            arms.push_back({g.kv_m, g.mode, 1024, 1, sh.n_rot, 3, true, "-hkv3", true});
+        }
     }
     for (const auto & a : arms) {
-        const std::string name = std::string("sparse-") + a.mode + "-n" + std::to_string(a.N) +
-                                 "-T" + std::to_string(a.T) + a.suffix;
+        const std::string name = (a.dense ? "dense-" : "sparse-") + std::string(a.mode) + "-n" +
+                                 std::to_string(a.N) + "-T" + std::to_string(a.T) + a.suffix;
         if ((name + " mode=" + a.mode).find(filter) == std::string::npos) continue;
         double rel_gate = 0.003, cos_gate = 0.999;
         for (const auto & g : bnkv_gates)
@@ -958,7 +999,8 @@ int main(int argc, char ** argv) {
         for (const auto & e : arm_gates)
             if (name == e.arm) { rel_gate = e.rel; cos_gate = e.cos; }
         ++ran;
-        if (!bnkv_sparse_case(name, a.mode, a.kv_m, a.N, a.T, a.n_rot, a.hkv, a.tail, rel_gate, cos_gate))
+        if (!bnkv_sparse_case(name, a.mode, a.kv_m, a.N, a.T, a.n_rot, a.hkv, a.tail, rel_gate, cos_gate,
+                              a.dense, a.cold_sets))
             ++failed;
     }
     // Task 3/4 rewind + mean arms: Hkv=2 is the production (GQA-12) geometry and Hkv=3 the TC

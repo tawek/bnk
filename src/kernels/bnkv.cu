@@ -3308,10 +3308,13 @@ void launch_bnkv_decode(const float * q, const BnkvLayerBuf & lb, const float * 
         }
     };
 
-    // G=12 (H=24, Hkv=2, Qwen3.8-Flash-Next): the TC256 sparse tiler only tiles 8 or 16 head
-    // rows, so this goes to the scalar pass1 with an exact GB*HS head split (see sparse below).
+    // G=12 (H=24, Hkv=2, Qwen3.8-Flash-Next): scalar pass1 with GB=6 x HS=2. GB*HS == G keeps
+    // the pass1 head map h = (hk*H_SPLIT + hsub)*G_BLK + warp bijective over all 24 heads, and
+    // the cold-miss collector bnkv_dense_collect_misses_k covers only heads [0, 2*G_BLK) per
+    // KV head (warp g plus g+G_BLK under has_h1, grid.y = Hkv with no H_SPLIT dimension), so
+    // the sparse chain's GB=4 x HS=3 would leave dense heads 8..11 without cold refinement.
     if (G == 16) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
-    else if (G == 12) run_g(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{});
+    else if (G == 12) run_g(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
     else if (G == 8) run_g(std::integral_constant<int, 8>{}, std::integral_constant<int, 1>{});
     else if (G == 4) run_g(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
     else if (G == 3) run_g(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
