@@ -41,6 +41,12 @@
 // (k_qh, 7*D/32) per (pos, kv-head), and a full-context store + re-pack leaves the guard bytes past
 // both plane ends untouched — the plan's undersized-v_qh corruption candidate does NOT exist in the
 // current kernels at this geometry, so no engine-side sizing fix cycle is needed.
+// Review addendum T5-A adds the reader's leg, planes-bnkv5-readback: the same 2048 rows written by
+// store + re-pack are read back through bnkv_dequant_to_f16 (no lb.pf_* hook, so real E8 cells)
+// into FP16 buffers with guards past their own ends, and compared with the norm+RoPE rows that went
+// in: relL2 0.0458969 (K45 0.0355516, V32 0.0491566), cos 0.99894618, no non-finite value, qh and
+// destination guards all clean (gate kPlanesReadbackGate). The reader walks the same 40/56 B cells
+// the writers wrote.
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -77,6 +83,14 @@ constexpr double kE8GateBnkv6 = 0.0235, kE8GateBnkv5 = 0.0405;
 // tensor-core reader's own rounding (FP16 Q/K/V + __expf): measured 0.00043112 for all five modes
 // at N=40960 (identical to 8 digits, because the keys are identical), so the gate is 1.3x that.
 constexpr double kPfStageGate = 0.0014;
+
+// planes-bnkv5-readback gate (T5-A): the E8_4532 cell round-trip through the production reader
+// (bnkv_dequant_to_f16 over rows written by store + the freeze_mean_and_repack pass, so cells are
+// quantized twice as the engine does before the mean freeze, then re-emitted as FP16). Measured
+// bit-stably relL2 0.0458969 over both planes (K45 0.0355516 vs its 31.95 dB spec floor 0.0253,
+// V32 0.0491566 vs 28.98 dB -> 0.0356: the gap is the second quantization + FP16 output), cos
+// 0.99894618. Gate 1.3x the mix, rel-only like the other E8 arms.
+constexpr double kPlanesReadbackGate = 0.060;
 
 template <typename U>
 void upload(DevBuf<U> & dst, const std::vector<U> & src) {
@@ -142,6 +156,17 @@ __global__ void reference_k(const float * q, const float * k, const float * v, c
         const float gate = qfull[w * 2 * D + D + d];
         out[w * D + d] = acc[j] / sum / (1.f + expf(-gate));
     }
+}
+
+// Relative L2 error of a against b — the same metric compare_case prints and gates on.
+double rel_l2(const std::vector<float> & a, const std::vector<float> & b) {
+    double bb = 0, err = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double e = double(a[i]) - double(b[i]);
+        bb += double(b[i]) * double(b[i]);
+        err += e * e;
+    }
+    return std::sqrt(err / bb);
 }
 
 // Host-vector comparison; the printed line format is identical to case_result's.
@@ -885,6 +910,100 @@ bool bnkv_plane_guard_case(const std::string & name, const char * mode, int kv_m
     return ok;
 }
 
+// (T5-A) The reader's leg of the same sizing question: the writers fit the budget, so does
+// bnkv_dequant_to_f16 (the production read path, reached by prefill staging and by nothing else in
+// decode) read the SAME cells back? Fill the planes at bnkv5 geometry with the real writers (one
+// 2048-row store + the freeze_mean_and_repack pass), leave lb.pf_* null so the dequant really
+// decodes E8 cells instead of copying the current chunk's exact FP32 rows (bnkv.cu:3636), then
+// reconstruct all 2048 rows into F16 buffers that carry 256 pattern bytes past their own end and
+// compare them with the FP32 rows that went in (host-copied AFTER the norm + partial RoPE, since
+// attn_prep_bnkv rewrites k in place on the device).
+// Three things must hold: (1) the reconstruction lands inside bnkv5's documented cell SNR (K45(4)
+// 31.95 dB -> ~0.025, V32(4) 28.98 dB -> ~0.036 relative RMS; the sink rows and the 64-row local
+// ring come back exact, so the measured mix sits below that), (2) no non-finite output, and (3) no
+// guard byte moves — past the qh plane ends (the reader walking off its planes) or past the
+// dequant destination ends (the reader writing more per row than Hkv*D halves).
+bool bnkv_plane_readback_case(const std::string & name, const char * mode, int kv_m, int hkv, int N,
+                              double rel_gate) {
+    constexpr uint8_t kPat = 0xa5;
+    const size_t guard = 256, dst_guard = 128;  // dst_guard in halves = 256 bytes
+    const size_t kqh_b = (size_t) N * bnkv_mode_kqh_row_bytes(kv_m, hkv, D);
+    const size_t vqh_b = (size_t) N * bnkv_mode_vqh_row_bytes(kv_m, hkv, D);
+    const size_t rowsz = (size_t) N * hkv * D;
+    DevBuf<float> k, v, norm;
+    DevBuf<half> dst_k, dst_v;
+    DevBuf<int> zero;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    std::vector<float> src_k((size_t) N * hkv * D), src_v(src_k.size());
+    for (auto * b : {&src_k, &src_v})
+        for (size_t i = 0; i < b->size(); ++i) (*b)[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+    upload(k, src_k);
+    upload(v, src_v);
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    attn_prep_bnkv(nullptr, k.p, nullptr, norm.p, nullptr, N, 0, hkv, D, sh.n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+    // attn_prep_bnkv rewrote K in place on the device (norm + partial RoPE): the reference rows are
+    // what the device holds now, not what was uploaded.
+    CUDA_CHECK(cudaMemcpy(src_k.data(), k.p, src_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    dst_k.alloc(rowsz + dst_guard);  // dst_guard halves past each destination end
+    dst_v.alloc(rowsz + dst_guard);
+    CUDA_CHECK(cudaMemset(dst_k.p + rowsz, kPat, dst_guard * sizeof(half)));
+    CUDA_CHECK(cudaMemset(dst_v.p + rowsz, kPat, dst_guard * sizeof(half)));
+
+    size_t kbad = 0, vbad = 0, kdst_bad = 0, vdst_bad = 0, nonfinite = 0;
+    double rel_k = 0., rel_v = 0.;
+    std::vector<float> got, want;
+    {
+        BnkvHarness h(kv_m, 1, H, hkv, D, N, guard);
+        CUDA_CHECK(cudaMemset(h.k_qh.p + kqh_b, kPat, guard));
+        CUDA_CHECK(cudaMemset(h.v_qh.p + vqh_b, kPat, guard));
+        bnkv_store_kv(k.p, v.p, h.lb, N, hkv, D, nullptr, 0, nullptr);
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, kBnkvMeanWarmup, N, nullptr);
+        h.lb.mu_frozen = true;
+        bnkv_dequant_to_f16(h.lb, hkv, D, 0, N, dst_k.p, dst_v.p, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        kbad = guard_dirty(h.k_qh, kqh_b, kPat);
+        vbad = guard_dirty(h.v_qh, vqh_b, kPat);
+        // DevBuf::alloc zeroed the destination, so its guard region starts at rowsz and was armed
+        // with the pattern: anything the reader wrote past its destination (more than Hkv*D halves
+        // per row) shows up as a pattern byte changed there.
+        auto dst_dirty = [&](const half * dst) {
+            std::vector<uint8_t> g(dst_guard * sizeof(half));
+            CUDA_CHECK(cudaMemcpy(g.data(), dst + rowsz, g.size(), cudaMemcpyDeviceToHost));
+            size_t bad = 0;
+            for (const uint8_t b : g) bad += b != kPat;
+            return bad;
+        };
+        kdst_bad = dst_dirty(dst_k.p);
+        vdst_bad = dst_dirty(dst_v.p);
+        std::vector<half> hk(rowsz), hv(rowsz);
+        CUDA_CHECK(cudaMemcpy(hk.data(), dst_k.p, rowsz * sizeof(half), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hv.data(), dst_v.p, rowsz * sizeof(half), cudaMemcpyDeviceToHost));
+        std::vector<float> fk(rowsz), fv(rowsz);
+        for (size_t i = 0; i < rowsz; ++i) {
+            fk[i] = __half2float(hk[i]);
+            fv[i] = __half2float(hv[i]);
+            nonfinite += !std::isfinite(fk[i]) || !std::isfinite(fv[i]);
+        }
+        rel_k = rel_l2(fk, src_k);
+        rel_v = rel_l2(fv, src_v);
+        got.reserve(2 * rowsz);
+        want.reserve(2 * rowsz);
+        got.insert(got.end(), fk.begin(), fk.end());
+        got.insert(got.end(), fv.begin(), fv.end());
+        want.insert(want.end(), src_k.begin(), src_k.end());
+        want.insert(want.end(), src_v.begin(), src_v.end());
+    }
+    printf("probe %s mode=%s qh_guard=k/v %zu/%zu dst_guard=k/v %zu/%zu nonfinite=%zu "
+           "relL2_k=%.6g relL2_v=%.6g\n", name.c_str(), mode, kbad, vbad, kdst_bad, vdst_bad,
+           nonfinite, rel_k, rel_v);
+    fflush(stdout);  // keep the audit line ahead of any later crash's lost buffer
+    return compare_case(name, mode, got, want, rel_gate, 0.) && !kbad && !vbad && !kdst_bad &&
+           !vdst_bad && !nonfinite;
+}
+
 struct SparseArm {
     int kv_m;
     const char * mode;
@@ -1061,6 +1180,12 @@ int main(int argc, char ** argv) {
         if ((name + " mode=bnkv5").find(filter) != std::string::npos) {
             ++ran;
             if (!bnkv_plane_guard_case(name, "bnkv5", 6, 2, 2048)) ++failed;
+        }
+        // T5-A addendum: the same planes read back through the production reader.
+        const std::string rb = "planes-bnkv5-readback";
+        if ((rb + " mode=bnkv5").find(filter) != std::string::npos) {
+            ++ran;
+            if (!bnkv_plane_readback_case(rb, "bnkv5", 6, 2, 2048, kPlanesReadbackGate)) ++failed;
         }
     }
     if (!ran) fprintf(stderr, "No cases matched '%s'\n", filter);
