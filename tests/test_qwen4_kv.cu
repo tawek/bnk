@@ -3,6 +3,11 @@
 // Gates (plan 2026-12-28): kvq f16 1e-3, q8 0.05, fp8 0.10, nvfp4 0.20; PR-DREA bnkv/bnkv3/bnko
 // relL2 < 0.003 AND cos > 0.999; E8 zero-host bnkv6/bnkv5 at their format SNR floor, calibrated on
 // the first passing run at ~1.3x the best observed relL2 (numbers recorded on kE8Gate* below).
+// Task 3 rewind arms: rewind-<mode>-{enginepath,invalidate} replays store-prefix -> T=8 spec
+// window at 2048 -> reject tail -> re-store C over 2052..2055 -> decode at 2056 in one harness,
+// and compares against a no-spec control (same sequence, committed rows stored once). mean-<mode>-spec
+// freezes mu at 512 while rejectable spec rows are in the buffer, then rewinds. Both gated with the
+// mode's own gate; -hkv2 variants are expected-red regression data for the GQA-12 dispatch bug.
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -88,14 +93,11 @@ __global__ void reference_k(const float * q, const float * k, const float * v, c
     }
 }
 
-// cos_gate = 0 keeps the rel-only gate of the kvq arms; its printed line stays unchanged.
-bool case_result(const std::string & name, const char * mode, const float * out, const float * ref, size_t n,
-                 double gate, double cos_gate = 0.) {
-    std::vector<float> a(n), b(n);
-    CUDA_CHECK(cudaMemcpy(a.data(), out, n * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(b.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost));
+// Host-vector comparison; the printed line format is identical to case_result's.
+bool compare_case(const std::string & name, const char * mode, const std::vector<float> & a,
+                  const std::vector<float> & b, double gate, double cos_gate) {
     double aa = 0, bb = 0, ab = 0, err = 0;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < a.size(); ++i) {
         const double x = a[i], y = b[i];
         aa += x * x;
         bb += y * y;
@@ -111,6 +113,15 @@ bool case_result(const std::string & name, const char * mode, const float * out,
         printf("[%s] %s mode=%s relL2=%.6g cos=%.8f gate=%.4g\n", ok ? "OK" : "FAIL",
                name.c_str(), mode, rel, cos, gate);
     return ok;
+}
+
+// cos_gate = 0 keeps the rel-only gate of the kvq arms; its printed line stays unchanged.
+bool case_result(const std::string & name, const char * mode, const float * out, const float * ref, size_t n,
+                 double gate, double cos_gate = 0.) {
+    std::vector<float> a(n), b(n);
+    CUDA_CHECK(cudaMemcpy(a.data(), out, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(b.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost));
+    return compare_case(name, mode, a, b, gate, cos_gate);
 }
 
 bool kvq_case(const std::string & name, const char * mode, int T, double gate) {
@@ -301,6 +312,189 @@ bool bnkv_sparse_case(const std::string & name, const char * mode, int kv_m, int
     return case_result(name, mode, out.p, ref.p, out.n, rel_gate, cos_gate);
 }
 
+// ---- Task 3: MTP speculate -> rewind -> re-store repro -------------------------------
+// Prefix [0,2048) is stored by a staged prefill (mean frozen at 512 like the sparse arms), then a
+// speculative T=8 window lands at pos 2048. The commit keeps rows 2048..2051 and re-stores fresh
+// C rows over 2052..2055 (cells are overwritten either way; the differential is the LRU cache
+// tags / local ring / stamps that store_kv maintains). Decode at pos0=2056 is compared against a
+// no-speculation control that stored the committed rows directly in a fresh harness.
+// spec=false is the control; spec=true replays the window, optionally calling
+// bnkv_cache_invalidate_from(2052) (`-invalidate`, reference-intended) or skipping it
+// (`-enginepath`, what the engine does today).
+std::vector<float> run_rewind_arm(int kv_m, int hkv, bool spec, bool invalidate) {
+    constexpr int N = 2048, SW = 8;  // committed 4, replaced tail SW/2 = 4
+    constexpr int nfz = kBnkvMeanWarmup;
+    const int dec = N + SW;  // decode row pos
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    // k_spec/v_spec hold tokens B over [N,N+SW); k_ctl/v_ctl hold committed B[0..3] + fresh C.
+    std::vector<float> k_spec((size_t) (dec + 1) * hkv * D), v_spec(k_spec.size());
+    for (auto * b : {&k_spec, &v_spec})
+        for (size_t i = 0; i < b->size(); ++i) (*b)[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+    std::vector<float> c_k((size_t) (SW / 2) * hkv * D), c_v(c_k.size());
+    for (auto * b : {&c_k, &c_v}) for (float & f : *b) f = normal(rng);
+    std::vector<float> k_ctl = k_spec, v_ctl = v_spec;
+    const size_t coff = (size_t) (N + SW / 2) * hkv * D;
+    std::copy(c_k.begin(), c_k.end(), k_ctl.begin() + coff);
+    std::copy(c_v.begin(), c_v.end(), v_ctl.begin() + coff);
+    std::vector<float> qpf((size_t) nfz * H * 2 * D), qd((size_t) H * 2 * D);
+    for (float & f : qpf) f = normal(rng);
+    for (float & f : qd) f = normal(rng);
+
+    BnkvHarness h(kv_m, 1, H, hkv, D, dec + 1);
+    DevBuf<float> k, v, qfull_pf, q_pf, qfull_d, q_d, norm, out;
+    DevBuf<int32_t> sel, n_sel;
+    DevBuf<int> zero, pos_mid, pos_window, pos_tail, pos_dec;
+    upload(k, spec ? k_spec : k_ctl);
+    upload(v, spec ? v_spec : v_ctl);
+    upload(qfull_pf, qpf);
+    upload(qfull_d, qd);
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    upload(pos_mid, std::vector<int>{nfz});
+    upload(pos_window, std::vector<int>{N});
+    upload(pos_tail, std::vector<int>{N + SW / 2});
+    upload(pos_dec, std::vector<int>{dec});
+    q_pf.alloc((size_t) nfz * H * D);
+    q_d.alloc((size_t) H * D);
+    out.alloc(q_d.n);
+
+    // Same staged prefill order as bnkv_sparse_case, but the rotation + store stop at 2048; the
+    // [2048,2056) window is stored by the speculation path below.
+    attn_prep_bnkv(qfull_pf.p, k.p, norm.p, norm.p, q_pf.p, nfz, H, hkv, D, sh.n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+    if (h.lb.needs_dequant_prefill()) {
+        bnkv_freeze_from_f32(q_pf.p, k.p, v.p, h.lb, H, hkv, D, kBnkvSinks, nfz, nullptr, 0, 0, 0, sh.n_rot);
+        h.lb.mu_frozen = true;
+    }
+    attn_prep_bnkv(nullptr, k.p + (size_t) nfz * hkv * D, nullptr, norm.p, nullptr, N - nfz, 0, hkv, D,
+                   sh.n_rot, sh.rope_base, pos_mid.p, sh.eps, nullptr);
+    // Rotate the [N,N+SW) window rows once; the spec arm re-rotates its tail after overwriting
+    // with C, so both arms end with identical normed+rotated K content per position.
+    attn_prep_bnkv(nullptr, k.p + (size_t) N * hkv * D, nullptr, norm.p, nullptr, SW, 0, hkv, D,
+                   sh.n_rot, sh.rope_base, pos_window.p, sh.eps, nullptr);
+    bnkv_store_kv(k.p, v.p, h.lb, N, hkv, D, nullptr, 0, nullptr);
+    if (!h.lb.mu_frozen && N >= nfz) {
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, nfz, N, nullptr);
+        h.lb.mu_frozen = true;
+    }
+    if (spec) {
+        // T=8 verify window at pos N (tokens B), reject the tail, re-store C over N+4..N+7.
+        bnkv_store_kv(k.p + (size_t) N * hkv * D, v.p + (size_t) N * hkv * D, h.lb, SW, hkv, D,
+                      nullptr, N, nullptr);
+        if (invalidate) bnkv_cache_invalidate_from(h.lb, hkv, N + SW / 2, nullptr);
+        CUDA_CHECK(cudaMemcpy(k.p + coff, c_k.data(), c_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(v.p + coff, c_v.data(), c_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+        attn_prep_bnkv(nullptr, k.p + coff, nullptr, norm.p, nullptr, SW / 2, 0, hkv, D, sh.n_rot,
+                       sh.rope_base, pos_tail.p, sh.eps, nullptr);
+        bnkv_store_kv(k.p + coff, v.p + coff, h.lb, SW / 2, hkv, D, nullptr, N + SW / 2, nullptr);
+    } else {
+        // Control: the committed 8 rows (B[0..3] + C) go in one store, no speculation ever seen.
+        bnkv_store_kv(k.p + (size_t) N * hkv * D, v.p + (size_t) N * hkv * D, h.lb, SW, hkv, D,
+                      nullptr, N, nullptr);
+    }
+    // Decode row at pos 2056, identical content in both arms (engine.cpp:1765-1782 sequence).
+    attn_prep_bnkv(qfull_d.p, k.p + (size_t) dec * hkv * D, norm.p, norm.p, q_d.p, 1, H, hkv, D,
+                   sh.n_rot, sh.rope_base, pos_dec.p, sh.eps, nullptr);
+    bnkv_store_kv(k.p + (size_t) dec * hkv * D, v.p + (size_t) dec * hkv * D, h.lb, 1, hkv, D,
+                  nullptr, dec, nullptr);
+    selection(sel, n_sel, dec, 1, 7);
+    bnkv_sparse_decode(q_d.p, h.lb, qfull_d.p, sel.p, n_sel.p, out.p, 1, H, hkv, D, sh.ratio,
+                       sh.top_blocks, true, nullptr, dec, scale, h.sc, nullptr,
+                       BnkvBias{nullptr, 0, false, 0, true});
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<float> o(out.n);
+    CUDA_CHECK(cudaMemcpy(o.data(), out.p, out.n * sizeof(float), cudaMemcpyDeviceToHost));
+    return o;
+}
+
+bool bnkv_rewind_case(const std::string & name, const char * mode, int kv_m, int hkv, bool invalidate,
+                      double rel_gate, double cos_gate) {
+    auto ctrl = run_rewind_arm(kv_m, hkv, false, false);
+    auto got = run_rewind_arm(kv_m, hkv, true, invalidate);
+    return compare_case(name, mode, got, ctrl, rel_gate, cos_gate);
+}
+
+// Pre-warmup mean pollution: 504 prefix rows + a spec window at 504..511 cross the freeze point,
+// mu is frozen at 512 *while the rejectable B rows are still in the buffer*, then the tail is
+// re-stored with C (invalidate_from only clears tags, never mu). Control freezes without spec
+// rows. Compare spec vs control; the differential here is mu_K/mu_V, not the cells. Mirrors the
+// engine's forward-time freeze at pos >= 512 (engine.cpp:2136-2141). Probe finding 2026-12-28:
+// re-running freeze_mean_and_repack after the fact is NOT innocuous (repack is non-idempotent in
+// ultra/E8: second pass corrupts, relL2 ~0.6), so a Task 4 mu fix cannot simply refreeze.
+std::vector<float> run_mean_arm(int kv_m, int hkv, bool spec) {
+    constexpr int PRE = 504, SW = 8;  // 504 + 8 = 512 = kBnkvMeanWarmup exactly at the freeze
+    const int dec = PRE + SW;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    std::vector<float> k_spec((size_t) (dec + 1) * hkv * D), v_spec(k_spec.size());
+    for (auto * b : {&k_spec, &v_spec})
+        for (size_t i = 0; i < b->size(); ++i) (*b)[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+    std::vector<float> c_k((size_t) (SW / 2) * hkv * D), c_v(c_k.size());
+    for (auto * b : {&c_k, &c_v}) for (float & f : *b) f = normal(rng);
+    std::vector<float> k_ctl = k_spec, v_ctl = v_spec;
+    const size_t coff = (size_t) (PRE + SW / 2) * hkv * D;
+    std::copy(c_k.begin(), c_k.end(), k_ctl.begin() + coff);
+    std::copy(c_v.begin(), c_v.end(), v_ctl.begin() + coff);
+    std::vector<float> qd((size_t) H * 2 * D);
+    for (float & f : qd) f = normal(rng);
+
+    BnkvHarness h(kv_m, 1, H, hkv, D, dec + 1);
+    DevBuf<float> k, v, qfull_d, q_d, norm, out;
+    DevBuf<int32_t> sel, n_sel;
+    DevBuf<int> zero, pos_tail, pos_dec;
+    upload(k, spec ? k_spec : k_ctl);
+    upload(v, spec ? v_spec : v_ctl);
+    upload(qfull_d, qd);
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    upload(pos_tail, std::vector<int>{PRE + SW / 2});
+    upload(pos_dec, std::vector<int>{dec});
+    q_d.alloc((size_t) H * D);
+    out.alloc(q_d.n);
+
+    // No freeze_from_f32 / staged prefill: rows go in while mu is still 0, and the freeze is the
+    // engine's pos==512 warmup freeze (bnkv_freeze_mean_and_repack) placed mid-sequence.
+    attn_prep_bnkv(nullptr, k.p, nullptr, norm.p, nullptr, dec, 0, hkv, D, sh.n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+    if (spec) {
+        bnkv_store_kv(k.p, v.p, h.lb, PRE, hkv, D, nullptr, 0, nullptr);
+        bnkv_store_kv(k.p + (size_t) PRE * hkv * D, v.p + (size_t) PRE * hkv * D, h.lb, SW, hkv, D,
+                      nullptr, PRE, nullptr);
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, dec, dec, nullptr);
+        h.lb.mu_frozen = true;
+        // Rewind to 508 and re-store C; mu stays frozen from the B-window state (no unfreeze path).
+        CUDA_CHECK(cudaMemcpy(k.p + coff, c_k.data(), c_k.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(v.p + coff, c_v.data(), c_v.size() * sizeof(float), cudaMemcpyHostToDevice));
+        attn_prep_bnkv(nullptr, k.p + coff, nullptr, norm.p, nullptr, SW / 2, 0, hkv, D, sh.n_rot,
+                       sh.rope_base, pos_tail.p, sh.eps, nullptr);
+        bnkv_store_kv(k.p + coff, v.p + coff, h.lb, SW / 2, hkv, D, nullptr, PRE + SW / 2, nullptr);
+    } else {
+        bnkv_store_kv(k.p, v.p, h.lb, dec, hkv, D, nullptr, 0, nullptr);
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, dec, dec, nullptr);
+        h.lb.mu_frozen = true;
+    }
+    attn_prep_bnkv(qfull_d.p, k.p + (size_t) dec * hkv * D, norm.p, norm.p, q_d.p, 1, H, hkv, D,
+                   sh.n_rot, sh.rope_base, pos_dec.p, sh.eps, nullptr);
+    bnkv_store_kv(k.p + (size_t) dec * hkv * D, v.p + (size_t) dec * hkv * D, h.lb, 1, hkv, D,
+                  nullptr, dec, nullptr);
+    selection(sel, n_sel, dec, 1, 7);
+    bnkv_sparse_decode(q_d.p, h.lb, qfull_d.p, sel.p, n_sel.p, out.p, 1, H, hkv, D, sh.ratio,
+                       sh.top_blocks, true, nullptr, dec, scale, h.sc, nullptr,
+                       BnkvBias{nullptr, 0, false, 0, true});
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<float> o(out.n);
+    CUDA_CHECK(cudaMemcpy(o.data(), out.p, out.n * sizeof(float), cudaMemcpyDeviceToHost));
+    return o;
+}
+
+bool bnkv_mean_case(const std::string & name, const char * mode, int kv_m, int hkv,
+                    double rel_gate, double cos_gate) {
+    auto ctrl = run_mean_arm(kv_m, hkv, false);
+    auto got = run_mean_arm(kv_m, hkv, true);
+    return compare_case(name, mode, got, ctrl, rel_gate, cos_gate);
+}
+
 struct SparseArm {
     int kv_m;
     const char * mode;
@@ -356,6 +550,28 @@ int main(int argc, char ** argv) {
         ++ran;
         if (!bnkv_sparse_case(name, a.mode, a.kv_m, a.N, a.T, a.n_rot, a.hkv, a.tail, rel_gate, cos_gate))
             ++failed;
+    }
+    // Task 3 rewind repro: hkv=3 (GQA 8, TC kernel path) is the working geometry; the -hkv2 arms
+    // carry the GQA-12 scalar dispatch bug (Task 2) and are expected-red regression data.
+    for (const auto & g : bnkv_gates) {
+        for (int hkv : {3, 2}) {
+            const std::string sfx = hkv == 3 ? "" : "-hkv2";
+            const std::string eng = "rewind-" + std::string(g.mode) + "-enginepath" + sfx;
+            const std::string inv = "rewind-" + std::string(g.mode) + "-invalidate" + sfx;
+            const std::string mean = "mean-" + std::string(g.mode) + "-spec" + sfx;
+            if ((eng + " mode=" + g.mode).find(filter) != std::string::npos) {
+                ++ran;
+                if (!bnkv_rewind_case(eng, g.mode, g.kv_m, hkv, false, g.rel, g.cos)) ++failed;
+            }
+            if ((inv + " mode=" + g.mode).find(filter) != std::string::npos) {
+                ++ran;
+                if (!bnkv_rewind_case(inv, g.mode, g.kv_m, hkv, true, g.rel, g.cos)) ++failed;
+            }
+            if ((mean + " mode=" + g.mode).find(filter) != std::string::npos) {
+                ++ran;
+                if (!bnkv_mean_case(mean, g.mode, g.kv_m, hkv, g.rel, g.cos)) ++failed;
+            }
+        }
     }
     if (!ran) fprintf(stderr, "No cases matched '%s'\n", filter);
     return !ran || failed ? 1 : 0;
