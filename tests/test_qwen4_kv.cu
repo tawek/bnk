@@ -1,14 +1,20 @@
 // Flash-Next QSA decode against unquantized FP32 K/V. Usage: test_qwen4_kv [--filter substring]
+//
+// Gates (plan 2026-12-28): kvq f16 1e-3, q8 0.05, fp8 0.10, nvfp4 0.20; PR-DREA bnkv/bnkv3/bnko
+// relL2 < 0.003 AND cos > 0.999; E8 zero-host bnkv6/bnkv5 at their format SNR floor, calibrated on
+// the first passing run at ~1.3x the best observed relL2 (numbers recorded on kE8Gate* below).
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "core/util.h"
+#include "kernels/bnkv.h"
 #include "kernels/kvq.cuh"
 #include "kernels/ops.h"
 #include "kernels/qsa.h"
@@ -16,9 +22,15 @@
 using namespace bnk;
 
 namespace {
-constexpr QsaShape sh{24, 2, 256, 4, 128, 4, 2048 / 4, 64, 1.e7f, 1.e-6f};
+constexpr QsaShape sh{24, 2, 256, 4, 128, 4, 512, 64, 1.e7f, 1.e-6f};
 constexpr int H = sh.H, Hkv = sh.Hkv, D = sh.D;
 constexpr float scale = 1.f / 16;  // 1/sqrt(D)
+
+// Calibrated 2026-12-28 at 1.3x the best observed relL2. All GQA-12 (Hkv=2) sparse arms are
+// corrupted by the scalar-path head dispatch (only 1 of 12 head groups is computed), so the
+// calibration comes from the TC-path arms (sparse-*-hkv3): bnkv6 best 0.0221 -> 0.029,
+// bnkv5 best 0.0370 -> 0.048. Re-calibrate at Hkv=2 after the GQA-12 dispatch fix.
+constexpr double kE8GateBnkv6 = 0.029, kE8GateBnkv5 = 0.048;
 
 template <typename U>
 void upload(DevBuf<U> & dst, const std::vector<U> & src) {
@@ -43,18 +55,19 @@ void selection(DevBuf<int32_t> & sel, DevBuf<int32_t> & n_sel, int pos0, int T, 
     upload(n_sel, counts);
 }
 
-// One warp per query head. Only the incomplete block is appended unconditionally.
+// One warp per query head. Only the incomplete block is appended unconditionally (has_tail).
 __global__ void reference_k(const float * q, const float * k, const float * v, const float * qfull,
-                            const int32_t * sel, const int32_t * n_sel, int pos0, float * out) {
+                            const int32_t * sel, const int32_t * n_sel, int pos0, float * out,
+                            int H, int Hkv, int ratio, int top_blocks, bool has_tail) {
     const int w = blockIdx.x, t = w / H, hk = (w % H) / (H / Hkv);
-    const int end = pos0 + t + 1, tail = end - end % sh.ratio;
-    const int selected = n_sel[t] * sh.ratio;
-    const int count = selected ? selected + end - tail : end;
+    const int end = pos0 + t + 1, tail = end - end % ratio;
+    const int selected = n_sel[t] * ratio;
+    const int count = selected ? selected + (has_tail ? end - tail : 0) : end;
     float m = -FLT_MAX, sum = 0, acc[8] = {};
     for (int i = 0; i < count; ++i) {
         int pos = i;
         if (selected) {
-            pos = i < selected ? sel[t * sh.top_blocks + i / sh.ratio] * sh.ratio + i % sh.ratio
+            pos = i < selected ? sel[t * top_blocks + i / ratio] * ratio + i % ratio
                                : tail + i - selected;
         }
         const int base = (pos * Hkv + hk) * D + threadIdx.x;
@@ -75,7 +88,9 @@ __global__ void reference_k(const float * q, const float * k, const float * v, c
     }
 }
 
-bool case_result(const std::string & name, const char * mode, const float * out, const float * ref, size_t n, double gate) {
+// cos_gate = 0 keeps the rel-only gate of the kvq arms; its printed line stays unchanged.
+bool case_result(const std::string & name, const char * mode, const float * out, const float * ref, size_t n,
+                 double gate, double cos_gate = 0.) {
     std::vector<float> a(n), b(n);
     CUDA_CHECK(cudaMemcpy(a.data(), out, n * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(b.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost));
@@ -88,9 +103,13 @@ bool case_result(const std::string & name, const char * mode, const float * out,
         err += (x - y) * (x - y);
     }
     const double rel = std::sqrt(err / bb), cos = ab / std::sqrt(aa * bb);
-    const bool ok = rel < gate && std::isfinite(cos);
-    printf("[%s] %s mode=%s relL2=%.6g cos=%.8f gate=%.4g\n", ok ? "OK" : "FAIL",
-           name.c_str(), mode, rel, cos, gate);
+    const bool ok = rel < gate && std::isfinite(cos) && (!cos_gate || cos > cos_gate);
+    if (cos_gate)
+        printf("[%s] %s mode=%s relL2=%.6g cos=%.8f gate=%.4g cos_gate=%.4g\n", ok ? "OK" : "FAIL",
+               name.c_str(), mode, rel, cos, gate, cos_gate);
+    else
+        printf("[%s] %s mode=%s relL2=%.6g cos=%.8f gate=%.4g\n", ok ? "OK" : "FAIL",
+               name.c_str(), mode, rel, cos, gate);
     return ok;
 }
 
@@ -134,10 +153,161 @@ bool kvq_case(const std::string & name, const char * mode, int T, double gate) {
     // Apply the same norm and partial RoPE to the original keys, keeping FP32 throughout.
     attn_prep_bnkv(nullptr, k, nullptr, norm, nullptr, n_kv, 0, Hkv, D, sh.n_rot,
                    sh.rope_base, zero, sh.eps, nullptr);
-    reference_k<<<T * H, 32>>>(q.p, k.p, v.p, qfull.p, sel.p, n_sel.p, pos0, ref.p);
+    reference_k<<<T * H, 32>>>(q.p, k.p, v.p, qfull.p, sel.p, n_sel.p, pos0, ref.p, H, Hkv,
+                               sh.ratio, sh.top_blocks, true);
     CUDA_CHECK(cudaGetLastError());
     return case_result(name, mode, out, ref, out.n, gate);
 }
+
+// One layer's BnkvLayerBuf wired exactly as Engine::alloc_seq (engine.cpp:730-792) builds it for
+// kv_m, plane sizes from bnkv_mode_*_row_bytes / cache caps, ULTRA sub-slicing via
+// bnkv_bind_ultra_ptrs, no host planes for the zero-host modes.
+struct BnkvHarness {
+    BnkvLayerBuf lb;
+    BnkvScratch sc;
+    DevBuf<uint8_t> k_q4, v_q4, k_qh, v_qh, scratch;
+    DevBuf<half> k_sc, v_sc, cache_k, cache_v;
+    DevBuf<float> mu_k, mu_v;
+    DevBuf<int32_t> tag;
+    DevBuf<uint32_t> stamp;
+    half * host_k = nullptr;
+    half * host_v = nullptr;
+
+    BnkvHarness(int kv_m, int T, int H, int Hkv, int D, int max_ctx) {
+        const bool zh = kv_m == 5 || kv_m == 6;
+        lb.format = bnkv_mode_format(kv_m);
+        lb.cache_cold_sets = bnkv_mode_cold_sets(kv_m);
+        lb.cache_cap = bnkv_mode_cache_cap(kv_m);
+        const size_t kq_b = (size_t) max_ctx * bnkv_mode_k_row_bytes(kv_m, Hkv, D);
+        const size_t vq_b = (size_t) max_ctx * bnkv_mode_v_row_bytes(kv_m, Hkv, D);
+        const size_t kqh_b = (size_t) max_ctx * bnkv_mode_kqh_row_bytes(kv_m, Hkv, D);
+        const size_t vqh_b = (size_t) max_ctx * bnkv_mode_vqh_row_bytes(kv_m, Hkv, D);
+        const size_t sc_b = (size_t) max_ctx * Hkv * sizeof(half);
+        const size_t hb = bnkv_mode_host_bytes(kv_m, max_ctx, Hkv, D);
+        // Cross-check against the engine's placement cell formula (engine.cpp:286-292): the test
+        // must allocate exactly the bytes the engine budgets per context cell.
+        const size_t cell = bnkv_mode_k_row_bytes(kv_m, Hkv, D) + bnkv_mode_v_row_bytes(kv_m, Hkv, D) +
+                            (size_t) Hkv * 4 + bnkv_mode_kqh_row_bytes(kv_m, Hkv, D) +
+                            bnkv_mode_vqh_row_bytes(kv_m, Hkv, D);
+        if (kq_b + vq_b + kqh_b + vqh_b + 2 * sc_b != cell * (size_t) max_ctx) {
+            fprintf(stderr, "BnkvHarness: plane bytes %zu != engine cell formula %zu\n",
+                    kq_b + vq_b + kqh_b + vqh_b + 2 * sc_b, cell * (size_t) max_ctx);
+            exit(2);
+        }
+        k_q4.alloc(kq_b);
+        v_q4.alloc(vq_b);
+        if (zh) {
+            k_qh.alloc(kqh_b);
+            v_qh.alloc(vqh_b);
+        }
+        k_sc.alloc(sc_b / sizeof(half));
+        v_sc.alloc(sc_b / sizeof(half));
+        mu_k.alloc((size_t) (zh ? 2 : 1) * Hkv * D);
+        mu_v.alloc((size_t) (zh ? 2 : 1) * Hkv * D);
+        const size_t cache_h = bnkv_mode_cache_halves(kv_m, Hkv, D);
+        cache_k.alloc(cache_h);
+        cache_v.alloc(cache_h);
+        tag.alloc((size_t) Hkv * lb.cache_cap);
+        stamp.alloc((size_t) Hkv * lb.cache_cap);
+        if (hb > 0) {
+            CUDA_CHECK(cudaHostAlloc((void **) &host_k, hb, cudaHostAllocMapped | cudaHostAllocPortable));
+            CUDA_CHECK(cudaHostAlloc((void **) &host_v, hb, cudaHostAllocMapped | cudaHostAllocPortable));
+        }
+        lb.k_q4 = k_q4.p;
+        lb.v_q4 = v_q4.p;
+        lb.k_qh = zh ? k_qh.p : nullptr;
+        lb.v_qh = zh ? v_qh.p : nullptr;
+        lb.k_sc = k_sc.p;
+        lb.v_sc = v_sc.p;
+        lb.mu_k = mu_k.p;
+        lb.mu_v = mu_v.p;
+        lb.bw_k = zh ? mu_k.p + (size_t) Hkv * D : nullptr;
+        lb.bw_v = zh ? mu_v.p + (size_t) Hkv * D : nullptr;
+        lb.cache_tag = tag.p;
+        lb.cache_stamp = stamp.p;
+        bnkv_bind_ultra_ptrs(lb, kv_m, max_ctx, Hkv, D, cache_k.p, cache_v.p, host_k, host_v);
+        lb.mu_frozen = false;
+        bnkv_layer_reset(lb, Hkv, D, nullptr);
+        scratch.alloc(bnkv_scratch_bytes(T, H, Hkv, D, max_ctx, zh));
+        CUDA_CHECK(cudaMemset(scratch.p, 0, scratch.n));
+        bnkv_scratch_bind(sc, scratch.p, T, H, Hkv, D, max_ctx, zh);
+    }
+    ~BnkvHarness() {
+        if (host_k) cudaFreeHost(host_k);
+        if (host_v) cudaFreeHost(host_v);
+    }
+};
+
+// Prefill rows [0,N) (chunk-0 FP32 calibration + store, mean frozen at 512), store T decode rows
+// at [N,N+T), then bnkv_sparse_decode at pos0=N against the FP32 reference on the same sel.
+bool bnkv_sparse_case(const std::string & name, const char * mode, int kv_m, int N, int T,
+                      int n_rot, int hkv, bool has_tail, double rel_gate, double cos_gate) {
+    const int nfz = kBnkvMeanWarmup;  // exact FP32 calibration window [16,512) of the prefill chunk
+    BnkvHarness h(kv_m, T, H, hkv, D, N + T);
+    DevBuf<float> k, v, qfull_pf, q_pf, qfull_d, q_d, norm, out, ref;
+    DevBuf<int32_t> sel, n_sel;
+    DevBuf<int> zero, pos_mid, pos_dec;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    const int rows = N + T;
+    std::vector<float> x((size_t) rows * hkv * D);
+    for (auto * buf : {&k, &v}) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+        upload(*buf, x);
+    }
+    x.assign((size_t) nfz * H * 2 * D, 0.f);
+    for (float & f : x) f = normal(rng);
+    upload(qfull_pf, x);
+    x.assign((size_t) T * H * 2 * D, 0.f);
+    for (float & f : x) f = normal(rng);
+    upload(qfull_d, x);
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    upload(pos_mid, std::vector<int>{nfz});
+    upload(pos_dec, std::vector<int>{N});
+    q_pf.alloc((size_t) nfz * H * D);
+    q_d.alloc((size_t) T * H * D);
+    out.alloc(q_d.n);
+    ref.alloc(q_d.n);
+
+    // prefill.cpp:381-397 order: norm + rotated K in place, exact chunk-0 mean for the dequant
+    // modes, then the prefill store; the H=0 launch rotates K rows [512,N) without Q.
+    attn_prep_bnkv(qfull_pf.p, k.p, norm.p, norm.p, q_pf.p, nfz, H, hkv, D, n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+    if (h.lb.needs_dequant_prefill()) {
+        bnkv_freeze_from_f32(q_pf.p, k.p, v.p, h.lb, H, hkv, D, kBnkvSinks, nfz, nullptr, 0, 0, 0, n_rot);
+        h.lb.mu_frozen = true;
+    }
+    attn_prep_bnkv(nullptr, k.p + (size_t) nfz * hkv * D, nullptr, norm.p, nullptr, N - nfz, 0, hkv, D,
+                   n_rot, sh.rope_base, pos_mid.p, sh.eps, nullptr);
+    bnkv_store_kv(k.p, v.p, h.lb, N, hkv, D, nullptr, 0, nullptr);
+    if (!h.lb.mu_frozen && N >= nfz) {
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, nfz, N, nullptr);
+        h.lb.mu_frozen = true;
+    }
+    // engine.cpp:1765-1782 decode: attn_prep_bnkv + bnkv_store_kv + bnkv_sparse_decode.
+    attn_prep_bnkv(qfull_d.p, k.p + (size_t) N * hkv * D, norm.p, norm.p, q_d.p, T, H, hkv, D, n_rot,
+                   sh.rope_base, pos_dec.p, sh.eps, nullptr);
+    bnkv_store_kv(k.p + (size_t) N * hkv * D, v.p + (size_t) N * hkv * D, h.lb, T, hkv, D, nullptr, N, nullptr);
+    selection(sel, n_sel, N, T, 7);
+    bnkv_sparse_decode(q_d.p, h.lb, qfull_d.p, sel.p, n_sel.p, out.p, T, H, hkv, D, sh.ratio,
+                       sh.top_blocks, has_tail, nullptr, N, scale, h.sc, nullptr,
+                       BnkvBias{nullptr, 0, false, 0, true});
+    CUDA_CHECK(cudaGetLastError());
+    // The FP32 reference consumes the same normed/rotated q and k (rotated in place above) and sel.
+    reference_k<<<T * H, 32>>>(q_d.p, k.p, v.p, qfull_d.p, sel.p, n_sel.p, N, ref.p, H, hkv,
+                               sh.ratio, sh.top_blocks, has_tail);
+    CUDA_CHECK(cudaGetLastError());
+    return case_result(name, mode, out.p, ref.p, out.n, rel_gate, cos_gate);
+}
+
+struct SparseArm {
+    int kv_m;
+    const char * mode;
+    int N, T, n_rot, hkv;
+    bool tail;
+    const char * suffix;
+};
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -157,6 +327,35 @@ int main(int argc, char ** argv) {
             ++ran;
             if (!kvq_case(name, c.mode, T, c.gate)) ++failed;
         }
+    }
+    // bnkv-family sparse decode at Flash-Next shapes: GQA 12 (H=24/Hkv=2), n_rot=64, r=4, tail on
+    // (the engine's decode call), plus one-dimension bisection arms at n8192-T1: nrot=256 (full
+    // rotation), hkv=3 (GQA 8, the TC kernel path), notail (has_tail=false; note bnkv_sparse_cell
+    // reads sel entries as raw cells when !has_tail, a ratio=1/DSA-only convention).
+    const struct { int kv_m; const char * mode; double rel; double cos; } bnkv_gates[] = {
+        {4, "bnkv", 0.003, 0.999}, {7, "bnkv3", 0.003, 0.999}, {8, "bnko", 0.003, 0.999},
+        {5, "bnkv6", kE8GateBnkv6, 0.}, {6, "bnkv5", kE8GateBnkv5, 0.}
+    };
+    std::vector<SparseArm> arms;
+    for (const auto & g : bnkv_gates) {
+        for (int N : {1024, 8192})
+            for (int T : {1, 5}) arms.push_back({g.kv_m, g.mode, N, T, sh.n_rot, 2, true, ""});
+        if (g.kv_m == 4 || g.kv_m == 5)  // 64K context only for the two modes the plan tracks there
+            for (int T : {1, 5}) arms.push_back({g.kv_m, g.mode, 65536, T, sh.n_rot, 2, true, ""});
+        arms.push_back({g.kv_m, g.mode, 8192, 1, 256, 2, true, "-nrot256"});
+        arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 3, true, "-hkv3"});
+        arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 2, false, "-notail"});
+    }
+    for (const auto & a : arms) {
+        const std::string name = std::string("sparse-") + a.mode + "-n" + std::to_string(a.N) +
+                                 "-T" + std::to_string(a.T) + a.suffix;
+        if ((name + " mode=" + a.mode).find(filter) == std::string::npos) continue;
+        double rel_gate = 0.003, cos_gate = 0.999;
+        for (const auto & g : bnkv_gates)
+            if (g.kv_m == a.kv_m) { rel_gate = g.rel; cos_gate = g.cos; }
+        ++ran;
+        if (!bnkv_sparse_case(name, a.mode, a.kv_m, a.N, a.T, a.n_rot, a.hkv, a.tail, rel_gate, cos_gate))
+            ++failed;
     }
     if (!ran) fprintf(stderr, "No cases matched '%s'\n", filter);
     return !ran || failed ? 1 : 0;
