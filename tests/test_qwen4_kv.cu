@@ -26,6 +26,21 @@
 // coarse Q4, and the T=5 miss union exceeds the 4096/kv-head refine cap) — their gates are
 // calibrated to that cold-set regime (arm_gates below), measured identical for the scalar
 // G=12 and TC G=8 paths (forced-cold n8192: 0.0201 vs 0.0207 at equal miss load).
+// Task 5 arms: pf-stage-<mode> runs a 40960-row prefill, which crosses kQsaBnkvStageToks=32768 and
+// makes prefill.cpp attend through qsa_attention_prefill_staged — 32768-row key tiles (8192 blocks)
+// merged through acc_ml — instead of the resident planes; the probe rows are the last 8 of the
+// context. With the engine's current-chunk hook (prefill.cpp:398) every tile holds that chunk's
+// EXACT FP32 rows, so all five modes land on the reader's own FP16 rounding floor: relL2
+// 0.00043112, cos 0.99999991 (gate kPfStageGate = 1.3x). The crossing itself is not vacuous: the
+// same arm with n_tot truncated to one tile reads 0.504 (probe record in bnkv_pf_stage_case).
+// pf-stage-<mode>-planes drops the hook so the tile is re-dequantized from the compressed planes
+// (what a multi-chunk prefill does with an earlier chunk): 0.0041889 bnkv, 0.0063168 bnkv3,
+// 0.0210217 bnkv6, 0.0355448 bnkv5, bit-stable, in the modes' SNR order, gated at 1.3x those
+// floors. planes-bnkv5 byte-audits the E8_4532 qh planes at Hkv=2/D=256: the store writer and the
+// freeze_mean_and_repack writer each cover exactly the budgeted 40 B (v_qh, 5*D/32) and 56 B
+// (k_qh, 7*D/32) per (pos, kv-head), and a full-context store + re-pack leaves the guard bytes past
+// both plane ends untouched — the plan's undersized-v_qh corruption candidate does NOT exist in the
+// current kernels at this geometry, so no engine-side sizing fix cycle is needed.
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -55,6 +70,13 @@ constexpr float scale = 1.f / 16;  // 1/sqrt(D)
 // above those (0.02400 / 0.04109: a different RoPE width re-quantizes the cells) and carry their
 // own 1.3x gate in arm_gates. Previous (Task 2) TC-path-calibrated gates: 0.029 / 0.048.
 constexpr double kE8GateBnkv6 = 0.0235, kE8GateBnkv5 = 0.0405;
+
+// pf-stage-<mode> gate (Task 5): a single-chunk staged prefill hands the tiler the chunk's own
+// exact FP32 rows (prefill.cpp:398 -> bnkv.cu:3636), so every key these arms read is an exact
+// FP16 row and the mode's compression is NOT in the read path. The floor is the staged
+// tensor-core reader's own rounding (FP16 Q/K/V + __expf): measured 0.00043112 for all five modes
+// at N=40960 (identical to 8 digits, because the keys are identical), so the gate is 1.3x that.
+constexpr double kPfStageGate = 0.0014;
 
 template <typename U>
 void upload(DevBuf<U> & dst, const std::vector<U> & src) {
@@ -201,7 +223,9 @@ bool kvq_case(const std::string & name, const char * mode, int T, double gate) {
 
 // One layer's BnkvLayerBuf wired exactly as Engine::alloc_seq (engine.cpp:730-792) builds it for
 // kv_m, plane sizes from bnkv_mode_*_row_bytes / cache caps, ULTRA sub-slicing via
-// bnkv_bind_ultra_ptrs, no host planes for the zero-host modes.
+// bnkv_bind_ultra_ptrs, no host planes for the zero-host modes. qh_guard (Task 5's plane-sizing
+// audit) over-allocates the two qh planes by that many bytes past their engine-sized end and
+// records the sizes, so a kernel that writes past the plane shows up as a touched guard byte.
 struct BnkvHarness {
     BnkvLayerBuf lb;
     BnkvScratch sc;
@@ -212,8 +236,9 @@ struct BnkvHarness {
     DevBuf<uint32_t> stamp;
     half * host_k = nullptr;
     half * host_v = nullptr;
+    size_t kqh_bytes = 0, vqh_bytes = 0, qh_guard_bytes = 0;
 
-    BnkvHarness(int kv_m, int T, int H, int Hkv, int D, int max_ctx) {
+    BnkvHarness(int kv_m, int T, int H, int Hkv, int D, int max_ctx, size_t qh_guard = 0) {
         const bool zh = kv_m == 5 || kv_m == 6;
         lb.format = bnkv_mode_format(kv_m);
         lb.cache_cold_sets = bnkv_mode_cold_sets(kv_m);
@@ -237,8 +262,11 @@ struct BnkvHarness {
         k_q4.alloc(kq_b);
         v_q4.alloc(vq_b);
         if (zh) {
-            k_qh.alloc(kqh_b);
-            v_qh.alloc(vqh_b);
+            kqh_bytes = kqh_b;
+            vqh_bytes = vqh_b;
+            qh_guard_bytes = qh_guard;
+            k_qh.alloc(kqh_b + qh_guard);
+            v_qh.alloc(vqh_b + qh_guard);
         }
         k_sc.alloc(sc_b / sizeof(half));
         v_sc.alloc(sc_b / sizeof(half));
@@ -619,6 +647,226 @@ bool bnkv_mean_case(const std::string & name, const char * mode, int kv_m, int h
     return compare_case(name, mode, got, ctrl, rel_gate, cos_gate);
 }
 
+// ---- Task 5: prefill that CROSSES kQsaBnkvStageToks ---------------------------------------
+// prefill.cpp:361-370 switches a bnkv prefill's attention to qsa_attention_prefill_staged once
+// n_tot > kQsaBnkvStageToks = 32768. That reader is completely different from decode: keys come
+// back in tiles of step = kQsaBnkvStageToks/ratio*ratio rows (qsa.cu:1560-1571) — re-dequantized
+// from the VRAM planes for the zero-host AND ULTRA modes (needs_dequant_prefill), memcpy'd from
+// the pinned FP16 archive for bnko — and each query row's online-softmax state (m, l) is carried
+// between tiles in acc_ml while out holds the unnormalized accumulator. sel entries stay GLOBAL
+// block indices, so each tile binary-searches the row's sorted list for the blocks it owns
+// (qsa.cu:1370-1387) and only the last tile applies the gate and the 1/l normalization.
+// The arm replays the engine order exactly (prefill.cpp:381-405): norm+rotate chunk 0 with Q,
+// freeze_from_f32 on rows [16,512), norm+rotate the rest with H=0, store the whole chunk, freeze
+// the mean if chunk 0 did not already, prefill_pin_salient, then the current-chunk hook at :398
+// (lb.pf_k/pf_v/pf_pos0/pf_n) before the QSA rows run. It then attends over all N stored keys and
+// compares the LAST Tp rows against the same FP32 reference_k the sparse arms use, on the same
+// synthetic sel (128 of the 10240 complete blocks per row plus each row's tail).
+// Query rows sit at absolute positions [N-Tp, N): the staged kernel indexes q / qfull / out /
+// acc_ml by the ABSOLUTE row t = t0 + ti, so the harness passes pos0 = N - Tp with t0 = 0 and a
+// Tp-row q buffer instead of allocating q for all 40960 rows (~1 GB, over the VRAM budget).
+// lb.pf_* makes bnkv_dequant_to_f16 (qsa.cu:1565 -> bnkv.cu:3636) copy the CURRENT chunk's exact
+// FP32 rows straight into the tile, so a single-chunk prefill attends to exact FP16 K/V in every
+// mode: what the crossing adds is the tiling / acc_ml merge / per-tile sel window, and its error
+// floor is FP16 rounding of K, V and Q plus __expf, NOT the mode's compression floor. That arm's
+// gate is kPfStageGate; the -planes arms are gated in arm_gates below.
+bool bnkv_pf_stage_case(const std::string & name, const char * mode, int kv_m, int N, int Tp,
+                        double rel_gate, double cos_gate, bool pf_exact = true) {
+    constexpr int nfz = kBnkvMeanWarmup;
+    const int probe0 = N - Tp;  // absolute position of the first probe row
+    BnkvHarness h(kv_m, 1, H, Hkv, D, N);
+    DevBuf<float> k, v, qfull_pf, q_pf, qfull_d, q_d, norm, out, ref;
+    DevBuf<int32_t> sel, n_sel;
+    DevBuf<int> zero, pos_mid, pos_probe;
+    DevBuf<half> stage_k, stage_v;
+    DevBuf<float> acc_ml;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    std::vector<float> x((size_t) N * Hkv * D);
+    for (auto * buf : {&k, &v}) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+        upload(*buf, x);
+    }
+    x.assign((size_t) nfz * H * 2 * D, 0.f);
+    for (float & f : x) f = normal(rng);
+    upload(qfull_pf, x);
+    x.assign((size_t) Tp * H * 2 * D, 0.f);
+    for (float & f : x) f = normal(rng);
+    upload(qfull_d, x);
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    upload(pos_mid, std::vector<int>{nfz});
+    upload(pos_probe, std::vector<int>{probe0});
+    q_pf.alloc((size_t) nfz * H * D);
+    q_d.alloc((size_t) Tp * H * D);
+    out.alloc(q_d.n);
+    ref.alloc(q_d.n);
+    // prefill.cpp:64-66 carves the tile pair at min(max_ctx, kQsaBnkvStageToks) rows, which is all
+    // qsa_attention_prefill_staged ever fills at once. 32768 x Hkv x D halves = 32 MiB each.
+    stage_k.alloc((size_t) kQsaBnkvStageToks * Hkv * D);
+    stage_v.alloc((size_t) kQsaBnkvStageToks * Hkv * D);
+    acc_ml.alloc((size_t) Tp * H * 2);
+    selection(sel, n_sel, probe0, Tp, 7);
+
+    attn_prep_bnkv(qfull_pf.p, k.p, norm.p, norm.p, q_pf.p, nfz, H, Hkv, D, sh.n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+    if (h.lb.needs_dequant_prefill()) {
+        bnkv_freeze_from_f32(q_pf.p, k.p, v.p, h.lb, H, Hkv, D, kBnkvSinks, nfz, nullptr, 0, 0, 0, sh.n_rot);
+        h.lb.mu_frozen = true;
+    }
+    attn_prep_bnkv(nullptr, k.p + (size_t) nfz * Hkv * D, nullptr, norm.p, nullptr, probe0 - nfz, 0,
+                   Hkv, D, sh.n_rot, sh.rope_base, pos_mid.p, sh.eps, nullptr);
+    attn_prep_bnkv(qfull_d.p, k.p + (size_t) probe0 * Hkv * D, norm.p, norm.p, q_d.p, Tp, H, Hkv, D,
+                   sh.n_rot, sh.rope_base, pos_probe.p, sh.eps, nullptr);
+    bnkv_store_kv(k.p, v.p, h.lb, N, Hkv, D, nullptr, 0, nullptr);
+    if (!h.lb.mu_frozen && N >= nfz) {
+        bnkv_freeze_mean_and_repack(h.lb, Hkv, D, kBnkvSinks, nfz, N, nullptr);
+        h.lb.mu_frozen = true;
+    }
+    // prefill.cpp:394-397. The kernel returns before reading q when the mode has no cold sets
+    // (zero-host default), when !zero_host(), or when N > 8192 — the engine hits that last case
+    // for every prefill bigger than 8192 rows, so the 512-row chunk-0 q pointer is in range here
+    // for exactly the reason it is in the engine's one-chunk call.
+    bnkv_prefill_pin_salient(q_pf.p, k.p, v.p, h.lb, N, H, Hkv, D, 0, scale, false, h.sc.sal_scratch,
+                             nullptr, 0, 0, 0);
+    // prefill.cpp:398 sets the current-chunk hook so the tiler serves that chunk's exact FP32 rows.
+    // The -planes variant skips it, which is what the engine does for keys of an EARLIER prefill
+    // chunk (pf_* only covers the chunk being attended): those tiles then come out of the
+    // compressed planes (bnkv/bnkv3: WHT-Q4 + Rotated E8-32 host residual, or a compact Q8ResC
+    // cache hit for the sink / local / LRU slots; bnkv6/bnkv5: the E8-DSO cells). bnko never uses
+    // the hook (its tile is the pinned exact-FP16 archive), so it gets no -planes arm.
+    if (pf_exact && h.lb.needs_dequant_prefill()) {
+        h.lb.pf_k = k.p;
+        h.lb.pf_v = v.p;
+        h.lb.pf_pos0 = 0;
+        h.lb.pf_n = N;
+        h.lb.pf_ldk = h.lb.pf_ldv = 0;
+    }
+    // host_k / host_v are the pinned archive for bnko (nullptr for the zero-host modes, where
+    // use_zh takes the dequant branch instead); zh_lb is passed unconditionally, as in prefill.cpp.
+    // Vacuity probe (2026-12-28, not an arm): passing n_tot = 32768 to this call (one tile, the
+    // rows [32768,40960) never staged) while keeping the same query rows and sel moves
+    // pf-stage-bnkv6 to relL2 0.50392 / cos 0.8915 and pf-stage-bnkv6-planes to 0.50412 — the
+    // second tile's keys are genuinely read and merged, so the 4e-4 above measures the crossing.
+    qsa_attention_prefill_staged(q_d.p, h.host_k, h.host_v, stage_k.p, stage_v.p, acc_ml.p, qfull_d.p,
+                                 sel.p, n_sel.p, out.p, 0, Tp, sh, probe0, N, scale, nullptr, &h.lb);
+    CUDA_CHECK(cudaGetLastError());
+    reference_k<<<Tp * H, 32>>>(q_d.p, k.p, v.p, qfull_d.p, sel.p, n_sel.p, probe0, ref.p, H, Hkv,
+                                sh.ratio, sh.top_blocks, true, false);
+    CUDA_CHECK(cudaGetLastError());
+    return case_result(name, mode, out, ref, out.n, rel_gate, cos_gate);
+}
+
+// ---- Task 5: bnkv5 (E8_4532) qh plane sizing ----------------------------------------------
+// The plan's corruption candidate: engine.cpp:752-753 budgets the bnkv5 qh planes with
+// bnkv_mode_kqh_row_bytes = 7*D/32 = 56 B per (pos, kv-head) and bnkv_mode_vqh_row_bytes = 40 B
+// (the 324 pseudo-mode of bnkv_e8_mode_qh_bytes), while the plan's review focus read the
+// BnkvLayerBuf comment as claiming 7*D/32 for V too — bnkv.h:65-66 today states 7*D/32 for K and
+// 5*D/32 for V, so the comment and the helper agree and only a kernel can settle it. A writer
+// whose per-row cell or row stride is bigger than that budget corrupts the NEXT row inside the
+// plane and pushes the final row's writes past the plane end.
+// Byte audit at production geometry (Hkv=2, D=256) with guard pattern bytes past each plane end:
+//   * store writer  bnkv_store_kv_k (bnkv.cu:1150/1152) and
+//   * repack writer bnkv_repack_e8_k (bnkv.cu:675/677, run by bnkv_freeze_mean_and_repack).
+// The E8 packer always writes its whole row cell (the overflow region starts with a 0xff sentinel
+// per 128-dim half, bnkv.cuh:419-420 and 704), so after a store of ONE position into a zeroed
+// plane the highest non-zero byte IS that writer's footprint: it must be exactly the per-position
+// budget (hkv cells), which also pins the row STRIDE the kernel uses to the budgeted one (a
+// bigger stride would put the hk=1 cell at 56 while the budget says 40, and rows past the first
+// would be clobbered). A footprint BELOW the budget fails the arm too: it means the sentinel
+// premise broke and the audit stopped seeing the whole cell. Then every row is stored / re-packed
+// and the guard bytes re-read: a stride that overshoots the budget spills the last row's writes
+// past the plane end. A guard trip is a production bug: record the offsets, do NOT patch kernels
+// in this test.
+size_t guard_dirty(const DevBuf<uint8_t> & plane, size_t plane_bytes, uint8_t pattern) {
+    std::vector<uint8_t> g(plane.n - plane_bytes);
+    CUDA_CHECK(cudaMemcpy(g.data(), plane.p + plane_bytes, g.size(), cudaMemcpyDeviceToHost));
+    size_t bad = 0;
+    for (const uint8_t b : g) bad += (b != pattern);
+    return bad;
+}
+
+// Highest non-zero byte index (exclusive) within the plane's budgeted bytes.
+size_t plane_high_water(const DevBuf<uint8_t> & plane, size_t plane_bytes) {
+    std::vector<uint8_t> b(plane_bytes);
+    CUDA_CHECK(cudaMemcpy(b.data(), plane.p, plane_bytes, cudaMemcpyDeviceToHost));
+    size_t hi = 0;
+    for (size_t i = 0; i < plane_bytes; ++i)
+        if (b[i]) hi = i + 1;
+    return hi;
+}
+
+bool bnkv_plane_guard_case(const std::string & name, const char * mode, int kv_m, int hkv, int N) {
+    constexpr uint8_t kPat = 0xa5;
+    const size_t kqh_row = bnkv_mode_kqh_row_bytes(kv_m, hkv, D);
+    const size_t vqh_row = bnkv_mode_vqh_row_bytes(kv_m, hkv, D);
+    const size_t kqh_b = (size_t) N * kqh_row, vqh_b = (size_t) N * vqh_row;
+    const size_t guard = 256;
+    DevBuf<float> k, v, norm;
+    DevBuf<int> zero;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    std::vector<float> x((size_t) N * hkv * D);
+    for (auto * buf : {&k, &v}) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+        upload(*buf, x);
+    }
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    // Norm + rotate every K row once (the planes see engine-real content, not raw noise).
+    attn_prep_bnkv(nullptr, k.p, nullptr, norm.p, nullptr, N, 0, hkv, D, sh.n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+
+    // (1) store writer: one position for the footprint, then the whole context for the guards.
+    size_t kfoot = 0, vfoot = 0, kbad = 0, vbad = 0, rkfoot = 0, rvfoot = 0, rkbad = 0, rvbad = 0;
+    {
+        BnkvHarness h(kv_m, 1, H, hkv, D, N, guard);
+        CUDA_CHECK(cudaMemset(h.k_qh.p + kqh_b, kPat, guard));
+        CUDA_CHECK(cudaMemset(h.v_qh.p + vqh_b, kPat, guard));
+        bnkv_store_kv(k.p, v.p, h.lb, 1, hkv, D, nullptr, 0, nullptr);
+        kfoot = plane_high_water(h.k_qh, kqh_b);
+        vfoot = plane_high_water(h.v_qh, vqh_b);
+        bnkv_store_kv(k.p + (size_t) hkv * D, v.p + (size_t) hkv * D, h.lb, N - 1, hkv, D, nullptr, 1, nullptr);
+        kbad = guard_dirty(h.k_qh, kqh_b, kPat);
+        vbad = guard_dirty(h.v_qh, vqh_b, kPat);
+    }
+    // (2) repack writer, same single-position probe (mu stays 0: freeze_mean_e8_k averages the
+    // untouched zero cells of rows [16,512), and the audit is about bytes, not accuracy).
+    {
+        BnkvHarness h(kv_m, 1, H, hkv, D, N, guard);
+        CUDA_CHECK(cudaMemset(h.k_qh.p + kqh_b, kPat, guard));
+        CUDA_CHECK(cudaMemset(h.v_qh.p + vqh_b, kPat, guard));
+        bnkv_store_kv(k.p, v.p, h.lb, 1, hkv, D, nullptr, 0, nullptr);
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, kBnkvMeanWarmup, 1, nullptr);
+        h.lb.mu_frozen = true;
+        rkfoot = plane_high_water(h.k_qh, kqh_b);
+        rvfoot = plane_high_water(h.v_qh, vqh_b);
+    }
+    // (3) every row through both writers: the plane end is reached only if the LAST row's cell fits
+    // the budget the engine paid for, so this is where a wrong row STRIDE spills into the guard.
+    {
+        BnkvHarness h(kv_m, 1, H, hkv, D, N, guard);
+        CUDA_CHECK(cudaMemset(h.k_qh.p + kqh_b, kPat, guard));
+        CUDA_CHECK(cudaMemset(h.v_qh.p + vqh_b, kPat, guard));
+        bnkv_store_kv(k.p, v.p, h.lb, N, hkv, D, nullptr, 0, nullptr);
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, kBnkvMeanWarmup, N, nullptr);
+        h.lb.mu_frozen = true;
+        rkbad = guard_dirty(h.k_qh, kqh_b, kPat);
+        rvbad = guard_dirty(h.v_qh, vqh_b, kPat);
+    }
+    const bool ok = kfoot == kqh_row && vfoot == vqh_row && rkfoot == kqh_row && rvfoot == vqh_row &&
+                    !kbad && !vbad && !rkbad && !rvbad;
+    // cell = budgeted bytes per (pos, kv-head); *_pos = cell x hkv = the bytes one position owns;
+    // foot = highest byte a ONE-position store/repack touched (must equal *_pos, which pins the
+    // writer's row stride to the budget); guard = guard bytes past the plane end that a writer
+    // overwrote (0 = clean).
+    printf("[%s] %s mode=%s kqh_cell=%zu kqh_pos=%zu foot=%zu/%zu vqh_cell=%zu vqh_pos=%zu "
+           "foot=%zu/%zu guard_dirty=store k/v %zu/%zu repack k/v %zu/%zu gate=guards-intact\n",
+           ok ? "OK" : "FAIL", name.c_str(), mode, kqh_row / hkv, kqh_row, kfoot, rkfoot,
+           vqh_row / hkv, vqh_row, vfoot, rvfoot, kbad, vbad, rkbad, rvbad);
+    return ok;
+}
+
 struct SparseArm {
     int kv_m;
     const char * mode;
@@ -675,7 +923,20 @@ int main(int argc, char ** argv) {
         {"sparse-bnkv-n65536-T1", 0.021, 0.999},
         {"sparse-bnkv-n65536-T5", 0.108, 0.996},
         {"sparse-bnkv6-n8192-T1-nrot256", 0.0312, 0.},
-        {"sparse-bnkv5-n8192-T1-nrot256", 0.0534, 0.}
+        {"sparse-bnkv5-n8192-T1-nrot256", 0.0534, 0.},
+        // pf-stage-<mode>-planes: the tile comes out of the compressed planes with NO exact
+        // current-chunk hook (the engine's multi-chunk case: keys of an EARLIER chunk), and the
+        // staged reader has no refinement pass, so every one of the 512 selected keys is the
+        // plane's own dequant. Bit-stable across runs; gates are 1.3x those floors, in the mode's
+        // documented SNR order: bnkv 0.0041889 (cos 0.9999912: WHT-Q4 + Rotated E8-32 residual),
+        // bnkv3 0.0063168 (0.9999800: the V3 3-bit V cells), bnkv6 0.0210217 (0.9997790, E8-64),
+        // bnkv5 0.0355448 (0.9993681, E8-45/32). bnkv/bnkv3 land ABOVE their 0.003 sparse-decode
+        // gate for the same reason the n65536 cold arms do: no cache hits (an 8192-slot LRU cannot
+        // hold a 40960-row store) and no refinement — the designed approximation, not corruption.
+        {"pf-stage-bnkv-planes", 0.0055, 0.999},
+        {"pf-stage-bnkv3-planes", 0.0082, 0.999},
+        {"pf-stage-bnkv6-planes", 0.0273, 0.},
+        {"pf-stage-bnkv5-planes", 0.0462, 0.},
     };
     std::vector<SparseArm> arms;
     for (const auto & g : bnkv_gates) {
@@ -727,6 +988,37 @@ int main(int argc, char ** argv) {
                 ++ran;
                 if (!bnkv_truncate_case(tr, g.mode, g.kv_m, hkv, g.rel, g.cos)) ++failed;
             }
+        }
+    }
+    // Task 5: prefill across the kQsaBnkvStageToks = 32768 boundary (40960 rows: the staged
+    // reader's second tile is 8192 rows, so the acc_ml merge and the per-tile sel window both run)
+    // plus the bnkv5 qh plane-sizing byte audit. Production geometry Hkv=2; the arms keep the
+    // mode's own gate only where the mode's compression is actually in the read path (see the
+    // pf-stage gate note above). VRAM: k/v FP32 168 MB + planes + one 32 MiB tile pair each.
+    const struct { int kv_m; const char * mode; } pf_stage_modes[] = {
+        {4, "bnkv"}, {7, "bnkv3"}, {5, "bnkv6"}, {6, "bnkv5"}, {8, "bnko"}
+    };
+    for (const auto & m : pf_stage_modes) {
+        for (int variant = 0; variant < 2; ++variant) {
+            if (variant && m.kv_m == 8) continue;  // bnko's tile is the exact host archive anyway
+            const std::string name = std::string("pf-stage-") + m.mode + (variant ? "-planes" : "");
+            if ((name + " mode=" + m.mode).find(filter) == std::string::npos) continue;
+            double rel_gate = 0.003, cos_gate = 0.999;
+            for (const auto & g : bnkv_gates)
+                if (g.kv_m == m.kv_m) { rel_gate = g.rel; cos_gate = g.cos; }
+            if (!variant) { rel_gate = kPfStageGate; cos_gate = 0.9995; }
+            for (const auto & e : arm_gates)
+                if (name == e.arm) { rel_gate = e.rel; cos_gate = e.cos; }
+            ++ran;
+            if (!bnkv_pf_stage_case(name, m.mode, m.kv_m, 40960, 8, rel_gate, cos_gate, !variant))
+                ++failed;
+        }
+    }
+    {
+        const std::string name = "planes-bnkv5";
+        if ((name + " mode=bnkv5").find(filter) != std::string::npos) {
+            ++ran;
+            if (!bnkv_plane_guard_case(name, "bnkv5", 6, 2, 2048)) ++failed;
         }
     }
     if (!ran) fprintf(stderr, "No cases matched '%s'\n", filter);
