@@ -10,6 +10,13 @@
 # --park-gib 24 --prefill-chunk 4096, MTP draft 7); the config's other engine envs (BNK_HCQ8 etc.)
 # pass through.
 #
+# --slots 7 is FORCED by multi (one slot per prompt; --solo decoding makes the per-conversation
+# drafting stats slot-independent), so the acceptance% in this table is NOT comparable to the
+# production 4-slot rates quoted in the serve conf - table.txt carries that footnote. The corpus is
+# one .txt/.ids pair per prompt (the plan's single battery.txt, split for the multi file list). The
+# acceptance reference arm (f16r, or f16 when no f16r is in --types) is always run and judged FIRST,
+# whatever order --types lists, so every other arm gets the delta gate.
+#
 #   bench/kv/kv_battery.sh MODEL.gguf [--types "f16 f16r q8 fp8 nvfp4 bnkv bnkv3 bnko bnkv6 bnkv5"]
 #                           [--mtp PATH] [--out DIR]
 #   --mtp defaults to $BNK_MTP, else ~/.cache/bnk/mtp/mtp-q2_0.gguf when it exists (no MTP without).
@@ -19,7 +26,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BATT="$HERE/bench/kv/battery"
 MODEL=""; OUT=""; MTP="${BNK_MTP:-}"
-[[ -z "$MTP" && -f "$HOME/.cache/bnk/mtp/mtp-q2_0.gguf" ]] && MTP="$HOME/.cache/bnk/mtp/mtp-q2_0.gguf"
+if [[ -z "$MTP" && -f "$HOME/.cache/bnk/mtp/mtp-q2_0.gguf" ]]; then MTP="$HOME/.cache/bnk/mtp/mtp-q2_0.gguf"; fi
 TYPES="f16 f16r q8 fp8 nvfp4 bnkv bnkv3 bnko bnkv6 bnkv5"
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,6 +37,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$MODEL" ]] || { echo "usage: bench/kv/kv_battery.sh MODEL.gguf [--types T] [--mtp P] [--out D]"; exit 2; }
+# the acceptance reference arm first, whatever order --types lists (f16r, else f16)
+REF=f16r; [[ " $TYPES " == *" f16r "* ]] || REF=f16
+if [[ " $TYPES " == *" $REF "* ]]; then
+  rest=""
+  for kv in $TYPES; do [[ "$kv" == "$REF" ]] || rest+="${rest:+ }$kv"; done
+  TYPES="$REF $rest"
+fi
 OUT="${OUT:-$HERE/bench/kv/out-$(date +%F)}"
 mkdir -p "$OUT"
 
@@ -43,7 +57,7 @@ for kv in $TYPES; do
   log="$OUT/$kv.log"
   if [[ "${KV_CHECK_ONLY:-0}" != 1 ]] && { [[ ! -s "$log" ]] || ! grep -q "^output\[$((${#NAMES[@]} - 1))\]:" "$log"; }; then
     mtp_args=()
-    [[ -n "$MTP" ]] && mtp_args=(--mtp "$MTP" --draft 7)
+    if [[ -n "$MTP" ]]; then mtp_args=(--mtp "$MTP" --draft 7); fi
     if ! "$HERE/build/bnk" multi --model "$MODEL" --tokens-file "$IDS" --kv-type "$kvt" \
         --ctx 262144 --gpus all --park-gib 24 --prefill-chunk 4096 --slots "${#NAMES[@]}" --solo \
         --max-new 96 "${mtp_args[@]}" > "$log" 2>&1; then
@@ -55,7 +69,8 @@ for kv in $TYPES; do
     # (decoded text per prompt) and $kv.summary (missing anchors; rounds, tokens, accepted, drafted)
     tokjson="$OUT/tokenizer.json"
     [[ -f "$tokjson" ]] || "$HERE/.venv/bin/python" "$HERE/tools/gguf_tokenizer_json.py" --gguf "$MODEL" --out "$tokjson"
-    "$HERE/.venv/bin/python" - "$log" "$tokjson" "$OUT/$kv.answers.txt" "$OUT/$kv.summary" <<'PY'
+    # a checker crash loses that mode's summary; the verdict loop then prints BROKEN and table.txt is still written
+    "$HERE/.venv/bin/python" - "$log" "$tokjson" "$OUT/$kv.answers.txt" "$OUT/$kv.summary" <<'PY' || true
 import re, sys
 import toks
 log, tokjson, anspath, sumpath = sys.argv[1:5]
@@ -63,7 +78,7 @@ names = "arithmetic capital leap repeat sequence water needle".split()
 anchors = {   # a sane model's answer must contain this; the broken bnkv runs did not (2026-12-26)
     "arithmetic": r"(?:^|[^0-9.])4(?:[^0-9.]|$)", "capital": "Paris",
     "leap": r"(?:^|[^0-9.])366(?:[^0-9.]|$)", "repeat": "HELLO WORLD 12345",
-    "sequence": "1 2 3 4 5", "water": "H2O|H\u2082O", "needle": "GARNET-HALCYON-7731-VERTEX",
+    "sequence": r"1 2 3 4 5(?!\s*\d)", "water": "H2O|H\u2082O", "needle": "GARNET-HALCYON-7731-VERTEX",
 }
 text = open(log).read()
 tk = toks.Tokenizer.from_file(tokjson)
@@ -87,31 +102,38 @@ PY
   fi
 done
 
-printf "%-8s %10s %14s  %s\n" mode tok/round "accepted%" verdict
-REF_ACC=""; REF_DRF=""
-for kv in $TYPES; do
-  summary="$OUT/$kv.summary"
-  tpr="-"; acc="-"; verdict="BROKEN (no run)"
+# one line per mode; a judge crash on any line still leaves the table complete (that line reads
+# BROKEN (checker error)), and the exit code aggregates at the end
+row() {
+  local kv="$1" summary="$OUT/$1.summary" tpr="-" acc="-" verdict="BROKEN (no run)" missing a d delta
+  local rounds emit
   if [[ -s "$summary" ]]; then
     missing="$(sed -n 's/^missing //p' "$summary")"
     read -r rounds emit a d _ <<<"$(sed -n 's/^decode //p' "$summary") 0 0 0 0"
     tpr=$(awk -v e="$emit" -v r="$rounds" 'BEGIN{if(r>0) printf "%.2f", e/r; else printf "-"}')
     acc=$(awk -v a="$a" -v d="$d" 'BEGIN{if(d>0) printf "%.1f%% (%s/%s)", 100*a/d, a, d; else printf "n/a"}')
+    if [[ "$kv" == "$REF" ]]; then REF_ACC="$a"; REF_DRF="$d"; fi
     if [[ -n "$missing" ]]; then
       verdict="BROKEN (no ${missing// /,})"
-    elif [[ "$kv" != f16r && -n "$REF_ACC" && "$a" -gt 0 && "$d" -gt 0 && "$REF_DRF" -gt 0 ]]; then
+    elif [[ "$kv" != "$REF" && -n "$REF_ACC" && "$a" -gt 0 && "$d" -gt 0 && "$REF_DRF" -gt 0 ]]; then
       delta=$(awk -v a="$a" -v d="$d" -v ra="$REF_ACC" -v rd="$REF_DRF" \
         'BEGIN{v=100*a/d-100*ra/rd; if(v<0)v=-v; printf "%.1f", v}')
       if awk -v x="$delta" 'BEGIN{exit !(x>10)}'; then
-        verdict="BROKEN (acceptance $delta pt off f16r)"
+        verdict="BROKEN (acceptance $delta pt off $REF)"
       else
         verdict="OK"
       fi
     else
       verdict="OK"
     fi
-    if [[ "$kv" == f16r ]]; then REF_ACC="$a"; REF_DRF="$d"; fi
   fi
   printf "%-8s %10s %14s  %s\n" "$kv" "$tpr" "$acc" "$verdict"
-done | tee "$OUT/table.txt"
+}
+{
+  printf "%-8s %10s %14s  %s\n" mode tok/round "accepted%" verdict
+  for kv in $TYPES; do
+    row "$kv" || printf "%-8s %10s %14s  %s\n" "$kv" "-" "-" "BROKEN (checker error)"
+  done
+  printf 'NOTE slots=7: multi takes one slot per prompt (--solo decode), so acceptance%% is NOT comparable to the production 4-slot rates quoted in the serve conf\n'
+} | tee "$OUT/table.txt"
 if grep -q BROKEN "$OUT/table.txt"; then exit 1; else exit 0; fi
