@@ -11,7 +11,7 @@
 // (sel blocks < pos0/4, tail ends at pos0+1, cache hits require tag==pos), so the engine needs
 // no cache invalidation on rewind. truncate-<mode> stores a spec window then decodes at the
 // truncated pos0 with NOTHING re-stored; passes gate for all modes (bnko bit-exact; ultra/E8
-// lose 6.6e-5..2.1e-3 from exact-ring eviction by the abandoned rows — accepted wart, see
+// lose 6.6e-5..1.64e-3 from exact-ring eviction by the abandoned rows — accepted wart, see
 // run_truncate_arm).
 // Task 4 arms: mean-<mode>-aftercommit models the FIXED engine mu-freeze order (the freeze at
 // engine.cpp fires only when the COMMITTED position, pos() minus pending/speculative rows,
@@ -24,8 +24,8 @@
 // Hkv=2 sparse arm green at the mode gate at n<=8192; the n65536 bnkv arms run outside the
 // mode's 16K-slot cache residency (all selected keys cold: tau=3e-4 leaves low-weight keys on
 // coarse Q4, and the T=5 miss union exceeds the 4096/kv-head refine cap) — their gates are
-// calibrated to that cold-set regime (arm_gates below), measured identical for the scalar
-// G=12 and TC G=8 paths (forced-cold n8192: 0.0201 vs 0.0207 at equal miss load).
+// calibrated to that cold-set regime (arm_gates below) and anchored in-suite by the
+// sparse-bnkv-n65536-T1/T5-hkv3 TC companions, not by the retracted forced-cold probes.
 // Task 5 arms: pf-stage-<mode> runs a 40960-row prefill, which crosses kQsaBnkvStageToks=32768 and
 // makes prefill.cpp attend through qsa_attention_prefill_staged — 32768-row key tiles (8192 blocks)
 // merged through acc_ml — instead of the resident planes; the probe rows are the last 8 of the
@@ -528,7 +528,7 @@ bool bnkv_rewind_case(const std::string & name, const char * mode, int kv_m, int
 // where rows 2048..2051 are in range (window stored vs never stored): relL2 0.0420/0.0420/
 // 0.0420/0.0421/0.0419 for bnkv/bnkv3/bnko/bnkv6/bnkv5 — those cells ARE read the moment pos0
 // claims them, so small relL2 at pos0=2048 means in-range-bounded reads, not dead state.
-// Observation: ultra/E8 arms are NOT bit-exact (6.6e-5..1.8e-3, gate-pass): the abandoned
+// Observation: ultra/E8 arms are NOT bit-exact (6.6e-5..1.64e-3, gate-pass): the abandoned
 // window's local-ring stores (pos%64 slots) overwrite the exact FP16 ring entries of the
 // committed rows 64 earlier (1984..1991), downgrading those reads to the lossier cold path
 // (Q8ResC / E8 cells). bnko is bit-exact because its ring and cold cache are both exact FP16.
@@ -1117,10 +1117,11 @@ int main(int argc, char ** argv) {
         // Forced-cold n8192 pair (bnkv only, cold_sets=2048): the cold capacity (kBnkvCacheBase
         // 80 + 2048 * kBnkvCacheWays 4 = 8272 slots) EXCEEDS the 8193 stored rows, so retention
         // is not the limit. The measured miss (1988 of the 2049 selected keys per KV head) is
-        // designed ULTRA behavior: pass 1 exact-caches only base/sink slots (bnkv.cu:975 gates
-        // hits on cs < kBnkvCacheBase), so every cold-slot key is re-scored and the ones above
-        // tau land on the fetch path, where the plane dequant picks up the row's cached E8
-        // residual (bnkv.cu:1737) — exact reconstruct, hence floors at the warm level (0.001373
+        // designed ULTRA behavior: pass 1 exact-caches only base/sink slots (the sparse-scalar
+        // pass-1 gates at bnkv.cu:2111/2146 refuse cache hits with cs >= kBnkvCacheBase), so every
+        // cold-slot key is re-scored from its coarse Q4 cells plus the cached Q8 residual
+        // (bnkv.cu:1737), and the ones above tau get the exact refinement through the fetch path
+        // (ref_ek/ref_ev + bnkv_miss_delta_final_k) — hence floors at the warm level (0.001373
         // G=12 vs 0.00181 TC). All misses fit under kBnkvMaxRef, so the pair pins the fully
         // refined cold route (the truncation regime is the dense pair below) G=12 scalar and
         // TC G=8 side by side, and guards the residual pick-up against coarse-only regressions.

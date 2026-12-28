@@ -339,7 +339,12 @@ void Engine::restore(size_t i) {
                 parked_.size());
 }
 
-// finish false: starts the host-to-device copies; true: waits for them and makes the entry the live state
+// finish false: starts the host-to-device copies; true: waits for them and makes the entry the live state.
+// Two-phase contract: the finish=false pass must NOT consume the parked entry - moving p.history, swapping
+// the ckpts into cur_->ckpts and drop_parked(i) below belong to the finish=true pass ONLY. Each stage runs
+// false then true for the same id; if the first pass consumed the entry, the finish=true pass fails the
+// search at the top ("restore: a pipeline stage lost the parked conversation") and the resume dies. So the
+// !finish block must end in `return;` (test_qwen4_kv has zero park coverage - this comment is the guard).
 void Engine::restore_copy(uint64_t id, bool finish) {
     DeviceScope ds(dev_);
     size_t i = parked_.size();
@@ -375,6 +380,7 @@ void Engine::restore_copy(uint64_t id, bool finish) {
                 cur_->bnkv[il].mu_frozen = frz;
             }
         }
+        return;
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));
     cur_->history = std::move(p.history);

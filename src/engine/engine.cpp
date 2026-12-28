@@ -1695,7 +1695,7 @@ void Engine::commit_here(int cnt) {
     // end (sel blocks < pos0/ratio, the tail ends at pos0+1, cache hits require tag==pos),
     // so no cache invalidation is called here (tests/test_qwen4_kv rewind/truncate arms).
     // Accepted wart: the abandoned rows' pos%64 local-ring stores evict the exact FP16 ring
-    // entries of the committed rows 64 earlier - a 6.6e-5..2.1e-3 accuracy dent in ultra/E8
+    // entries of the committed rows 64 earlier - a 6.6e-5..1.64e-3 accuracy dent in ultra/E8
     // only, measured gate-passing (truncate-<mode> arms).
     cur_->history.resize(cur_->history.size() - (cur_->pending_T - cnt));
     cur_->pending_T = 0;

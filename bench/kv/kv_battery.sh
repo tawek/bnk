@@ -8,7 +8,10 @@
 # check is BROKEN: the table is still written, the exit code is non-zero. The GPUs must be free (stop
 # the server first). Engine flags mirror the production serve conf (--ctx 262144 --gpus all
 # --park-gib 24 --prefill-chunk 4096, MTP draft 7); the config's other engine envs (BNK_HCQ8 etc.)
-# pass through.
+# pass through. Coverage note: this battery does NOT cross the mu freeze mid-MTP - the prompts are
+# ~110 tok (only the needle passes position 512, inside one clean prefill chunk), so engine fix B
+# (committed-position freeze) is pinned only by the kernel arms mean-<mode>-aftercommit; the Task 7
+# runbook carries the waiver.
 #
 # --slots 7 is FORCED by multi (one slot per prompt; --solo decoding makes the per-conversation
 # drafting stats slot-independent), so the acceptance% in this table is NOT comparable to the
