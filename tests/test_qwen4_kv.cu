@@ -1048,28 +1048,43 @@ int main(int argc, char ** argv) {
         {5, "bnkv6", kE8GateBnkv6, 0.}, {6, "bnkv5", kE8GateBnkv5, 0.}
     };
     // Per-arm gates where the shape leaves the mode's cache-resident regime or re-keys cells:
-    // - sparse-bnkv-n65536-*: the ULTRA cache is 4096x4=16K compact slots per KV head, so with
-    //   65K stored rows the 2049-key selected set is ~all cold: tau=3e-4 leaves keys with weight
-    //   <= tau*L on the coarse Q4 score, and at T=5 the window-union miss list (8023) exceeds
-    //   kBnkvMaxRef=4096/kv-head and is truncated. Measured floors 0.01586 (T1) / 0.0827 (T5,
-    //   +-1e-4 run drift) — identical on the TC G=8 path (probes: forced-cold n8192-T1
-    //   0.0201 G=12 vs 0.0207 hkv3; fully-refined cold 0.0044 vs 0.0047), so this is the mode's
-    //   designed approximation, not the Hkv=2 geometry. Gates 1.3x the floor (T5 drifted
-    //   relL2 0.0823..0.0829 / cos 0.99656..0.99665 across runs; the pre-Task-4 relL2~1.05
-    //   on the same arm was corruption). The sparse-bnkv-n8192-T1-coldcache pair runs the
-    //   cold-fetch route at n8192 with a 2048-set LRU (miss ~1988), in-suite.
+    // - sparse-bnkv-n65536-T*/-T*-hkv3: the ULTRA cache is 4096x4=16K compact slots per KV head,
+    //   so with 65K stored rows ~78% of the 2049-key selected set is cold: cold keys above
+    //   tau=3e-4 are fetch-refined exactly, but keys at or below tau*L stay on the coarse Q4
+    //   score — and at T=5 the window-union miss list (measured miss=8002..8023) exceeds
+    //   kBnkvMaxRef=4096/kv-head, so most misses are never refined at all. The in-suite
+    //   sparse-bnkv-n65536-T1/T5-hkv3 companions (G=8 TC dispatch, same 64K cold regime)
+    //   reproduce the floors (T1 0.0190 / T5 0.0779..0.0787, cos 0.99982 / 0.99690..0.99696),
+    //   pinning this as the mode's designed cold approximation, independent of the Hkv=2
+    //   geometry and of the dispatch path. Gates 1.3x each arm's own measured floor. (An earlier
+    //   forced-cold probe pair quoted at 0.0201/0.0207 is RETRACTED: shrinking the LRU cannot
+    //   reproduce that floor — sets 64..768 evict the refined rows back out of the cache and the
+    //   same arm lands at 0.093..0.128 instead.) The sparse-bnkv-n8192-T1-coldcache pair runs
+    //   the fully-refined cold-fetch route (measured miss ~1988 < kBnkvMaxRef) at n8192.
     // - *-nrot256 E8 arms: full-width RoPE changes the quantized cell content above the
     //   n_rot=64 floor; gate 1.3x their own observed values.
     const struct { const char * arm; double rel; double cos; } arm_gates[] = {
         {"sparse-bnkv-n65536-T1", 0.021, 0.999},
         {"sparse-bnkv-n65536-T5", 0.108, 0.996},
+        // n65536 TC companions (measured floors -> 1.3x gates: T1 0.01898 -> 0.0247 cos 0.999;
+        // T5 0.0779..0.0787 -> 0.1027, cos 0.99690..0.99696 -> 0.9965).
+        {"sparse-bnkv-n65536-T1-hkv3", 0.0247, 0.999},
+        {"sparse-bnkv-n65536-T5-hkv3", 0.1027, 0.9965},
         {"sparse-bnkv6-n8192-T1-nrot256", 0.0312, 0.},
         {"sparse-bnkv5-n8192-T1-nrot256", 0.0534, 0.},
-        // Forced-cold n8192 pair: 1.3x the measured floors (G=12 0.00137, TC G=8 0.00181 at equal
-        // ~1988-key miss load; cos 0.99999906 / 0.99999836). dense-n1024 pair: warm cache-resident
-        // dense decode, measured 0.00110 / 0.00105, mode default gates (0.003).
+        // Forced-cold n8192 pairs: sparse pair at 2048 sets (measured miss 1988 < kBnkvMaxRef,
+        // fully refined): 1.3x floors G=12 0.00137 / TC G=8 0.00181, cos 0.99999906/0.99999836.
+        // Dense pair at 64 sets: dense miss list 5415 > kBnkvMaxRef (truncation regime, atomic
+        // miss ordering makes relL2 run-variable: G=12 0.0833..0.0864 / TC G=8 0.0806..0.0808).
+        // The dense G=12 arm PINS the collector-coverage rule 2*G_BLK >= G: with the pre-fix
+        // dense dispatch GB=4 x HS=3 the SAME arm measured 0.0946..0.0949 / cos 0.99549, so the
+        // gate is deliberately NOT 1.3x (0.109 would be blind to the defect): 0.090 + cos 0.996
+        // sits above the GB=6 band, below the GB=4 band. hkv3 (G=8 TC, untouched by the fix)
+        // stays at 1.3x. dense-n1024 pair: warm cache-resident, 0.00110 / 0.00105, gate 0.003.
         {"sparse-bnkv-n8192-T1-coldcache", 0.0018, 0.999},
         {"sparse-bnkv-n8192-T1-coldcache-hkv3", 0.0024, 0.999},
+        {"dense-bnkv-n8192-T1-coldcache", 0.090, 0.996},
+        {"dense-bnkv-n8192-T1-coldcache-hkv3", 0.105, 0.996},
         // pf-stage-<mode>-planes: the tile comes out of the compressed planes with NO exact
         // current-chunk hook (the engine's multi-chunk case: keys of an EARLIER chunk), and the
         // staged reader has no refinement pass, so every one of the 512 selected keys is the
@@ -1090,15 +1105,25 @@ int main(int argc, char ** argv) {
             for (int T : {1, 5}) arms.push_back({g.kv_m, g.mode, N, T, sh.n_rot, 2, true, ""});
         if (g.kv_m == 4 || g.kv_m == 5)  // 64K context only for the two modes the plan tracks there
             for (int T : {1, 5}) arms.push_back({g.kv_m, g.mode, 65536, T, sh.n_rot, 2, true, ""});
+        // n65536 TC companion (G=8): same 64K cold regime through the other dispatch path, so
+        // the sparse-bnkv-n65536 regime gates are anchored by arms, not by retracted probes.
+        // VRAM stays inside the test budget (both arms ran with the live server holding 31.7
+        // GiB on each GPU).
+        if (g.kv_m == 4)
+            for (int T : {1, 5}) arms.push_back({g.kv_m, g.mode, 65536, T, sh.n_rot, 3, true, "-hkv3"});
         arms.push_back({g.kv_m, g.mode, 8192, 1, 256, 2, true, "-nrot256"});
         arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 3, true, "-hkv3"});
         arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 2, false, "-notail"});
-        // Forced-cold n8192 pair (bnkv only): a 2048-set cold LRU (8320 slots) cannot retain the
-        // 8193 stored rows, so ~1988 of the 2049 selected keys per KV head land on the cold
-        // fetch-refine path (probe: miss=1988 at this geometry) — the cold-refinement route the
-        // cache-resident default arms never exercise — G=12 scalar and TC G=8 side by side.
-        // Floors match the warm arms (0.001373 G=12 vs 0.001439 TC at equal miss load): fetch
-        // reconstruct is exact, so this pair guards the cold path against coarse-only regressions.
+        // Forced-cold n8192 pair (bnkv only, cold_sets=2048): the cold capacity (kBnkvCacheBase
+        // 80 + 2048 * kBnkvCacheWays 4 = 8272 slots) EXCEEDS the 8193 stored rows, so retention
+        // is not the limit. The measured miss (1988 of the 2049 selected keys per KV head) is
+        // designed ULTRA behavior: pass 1 exact-caches only base/sink slots (bnkv.cu:975 gates
+        // hits on cs < kBnkvCacheBase), so every cold-slot key is re-scored and the ones above
+        // tau land on the fetch path, where the plane dequant picks up the row's cached E8
+        // residual (bnkv.cu:1737) — exact reconstruct, hence floors at the warm level (0.001373
+        // G=12 vs 0.00181 TC). All misses fit under kBnkvMaxRef, so the pair pins the fully
+        // refined cold route (the truncation regime is the dense pair below) G=12 scalar and
+        // TC G=8 side by side, and guards the residual pick-up against coarse-only regressions.
         if (g.kv_m == 4) {
             arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 2, true, "-coldcache", false, 2048});
             arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 3, true, "-coldcache-hkv3", false, 2048});
@@ -1106,6 +1131,18 @@ int main(int argc, char ** argv) {
             // covering the BNK_NO_QSA dense path no sparse arm reaches; hkv3 companion (GB=8).
             arms.push_back({g.kv_m, g.mode, 1024, 1, sh.n_rot, 2, true, "", true});
             arms.push_back({g.kv_m, g.mode, 1024, 1, sh.n_rot, 3, true, "-hkv3", true});
+            // Dense + forced-cold n8192 pair (cold_sets=64: 80 + 256 slots << 8193 rows): the
+            // dense miss list (measured 5415) exceeds kBnkvMaxRef, so misses are truncated and
+            // only COLLECTED ones get refined — and the dense collector bnkv_dense_collect_misses_k
+            // covers only 2*G_BLK heads per KV head (has_h1 = warp + G_BLK < G, grid.y = Hkv, no
+            // H_SPLIT dimension). This is the route where the dispatch factorization CHANGES THE
+            // RESULT: the pre-fix GB=4 x HS=3 dense dispatch measured 0.0946..0.0949 here (heads
+            // 8..11 keep coarse cells) vs 0.0833..0.0864 for the fixed GB=6 x HS=2; the warm
+            // cache-resident dense arms are blind to it. (At 2048 sets every miss is still
+            // refined — the pair runs at the warm floors 0.00137/0.00151 — so the truncation-
+            // regime stress uses 64 sets.)
+            arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 2, true, "-coldcache", true, 64});
+            arms.push_back({g.kv_m, g.mode, 8192, 1, sh.n_rot, 3, true, "-coldcache-hkv3", true, 64});
         }
     }
     for (const auto & a : arms) {

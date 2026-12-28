@@ -2154,10 +2154,11 @@ void Engine::fwd_prepare(const std::vector<BatchWin> & batch, int lane, bool spe
             for (int s : states_) {
                 if (!c.is_attn(phys_[s]) || q->bnkv[s].mu_frozen) continue;
                 // repack_end = pos() may span past the committed end into pending/speculative
-                // rows; safe by design: the repack applies mu to each row's CURRENT cell bytes
-                // exactly once (bnkv.cu:1131-1133 subtract mu at store; the repack kernel is
-                // single-pass over cells), so rows already packed against this mu are no-ops and
-                // a rewind position re-stored later is re-packed once against the frozen mu.
+                // rows; safe because bnkv_freeze_mean_and_repack is single-pass over cells:
+                // within this one call each row's CURRENT cell bytes get mu subtracted exactly
+                // once. It is NOT idempotent - a second freeze would re-subtract mu from rows
+                // already packed against it (measured relL2 ~0.6), which is why the latch at
+                // the bottom of this loop must never be cleared once the cells are packed.
                 bnkv_freeze_mean_and_repack(q->bnkv[s], c.n_head_kv, c.head_dim, kBnkvSinks, kBnkvMeanWarmup, pos(), st_);
                 q->bnkv[s].mu_frozen = true;
             }
