@@ -54,24 +54,46 @@ prefill `bnkv_freeze_from_f32` / staged dequant), at Flash-Next shapes, or with 
      with a deterministic QSA `sel`/`nsel` block set (compress_ratio r=4) and `bnkv_attn_decode`
      (dense) as control; for kvq formats, store via `kv_store<M>` and read through a reference sparse
      attention using `kv_load8<M>` (mirrors `qsa_attn_partial_k`).
+   - **Speculative-window sequence arm (prime suspect, not optional):** store T=8 rows at speculative
+     positions, rewind the position, re-store different tokens over the same positions, then decode —
+     compare vs a no-speculation run. Live evidence implicates exactly this path: MTP acceptance
+     collapsed 55%->21-38% under bnkv, `bnkv_cache_invalidate_from` (bnkv.cu:3457) has **no call site**
+     in src/ (rejected rows' LRU cache entries/stamps survive), and the pre-warmup running mean
+     (`kBnkvMeanWarmup = 512`) integrates speculative rows that a later commit rejects, freezing a
+     wrong mu for the whole rest of the sequence.
+   - **Prefill-path arm:** bnkv prefill attention does not use `bnkv_*_decode` — it reads the pinned
+     host archive / staged VRAM dequant through `qsa_attention_prefill_staged` (qsa.cu:1545,
+     prefill.cpp:361-373). Test one ~40K-token synthetic staged-prefill arm crossing
+     `kQsaBnkvStageToks = 32768` (single-stage vs tiled-stage paths).
    - Shape matrix: D=256, H=24, Hkv=2, n_rot=64, r=4, T in {1, 5, 8}, context sizes {1K, 8K, 64K}
      (plus 256K for the latency-tolerant subset). Bisection variants when a case fails: n_rot 64 vs 256,
-     Hkv 2 vs 3 (ratio 12 vs 8), r 4 vs 64, T 1 vs 8 — one dimension at a time.
+     Hkv 2 vs 3 (ratio 12 vs 8), r 4 vs 64, T 1 vs 8, spec-rewind on/off — one dimension at a time.
    - Modes: all five bnkv formats + f16/q8/fp8/nvfp4, f16 as exact reference computed at FP32 in-kernel.
+     For bnkv5 also verify both qh plane sizes (`bnkv_mode_kqh_row_bytes` gives 7*D/32,
+     `bnkv_mode_vqh_row_bytes` maps v through the 324 pseudo-mode to 5*D/32 while the BnkvLayerBuf
+     comment claims 7*D/32 — an undersized v_qh allocation is itself a corruption candidate).
    - Metrics: rel L2 and cosine vs the fp32 reference attention output; for kvq formats additionally
      NLL/KL not at kernel level (E2E owns quality). PASS thresholds: f16 rel-L2 < 1e-3 (control),
-     q8 < 0.05, fp8 < 0.10, nvfp4 < 0.20 (calibrate after first run against test_kvq cell errors),
-     bnkv family: rel L2 < 0.003 and cos > 0.999 per docs/BNKV.md claims. Exit code non-zero on FAIL.
+     q8 < 0.05, fp8 < 0.10, nvfp4 < 0.20 (calibrate after first run against test_kvq cell errors);
+     PR-DREA modes (bnkv/bnkv3/bnko): rel L2 < 0.003 and cos > 0.999 per docs/BNKV.md; zero-host
+     E8 modes (bnkv6/bnkv5): threshold calibrated to their documented SNR floor (35.03 / 31.95 /
+     28.98 dB -> ~1.8-3.6% per-cell RMS), i.e. the gate is "at the format noise floor", and their real
+     verdict is the E2E table, not the kernel gate. Exit code non-zero on FAIL.
    - Runs with the live server up (few hundred MiB VRAM); prints a mode x shape table.
 2. Root-cause and fix what fails: kernel-level bisection first (the variant matrix above), then a single
-   fix in `src/kernels/bnkv.*` (or the engine call sites in `src/engine/engine.cpp` if the engine feeds
-   wrong arguments, e.g. `qsh_.ratio`/`top_blocks`/`n_rot` mismatches). One hypothesis at a time; the
-   failing test case is committed before the fix. Re-run f16/q8 controls with every change.
-3. E2E verification on the full model, per mode that passes stage 1: extend the kv_long pattern to a
-   Flash-Next run: `kv_long.sh` with `KV_TYPES` covering all nine modes (it already passes
-   `BNK_KV_TYPE` through), tokenized corpora `NAME-{8192,32768}-DEPTH.txt` built once (reuse the texts
-   bench/kv used: bnk docs prose + CUDA source, newer than training), KL/top-1 gate vs f16 reference
-   dump: mean KL <= ~0.02 and same-top1 >= 96% for "works"; record results in a small table under
+   fix in `src/kernels/bnkv.*` or `src/engine/engine.cpp` (call sites; note `bnkv_cache_invalidate_from`
+   existing but uncalled), or `src/kernels/qsa.cu` if the staged-prefill arm fails. One hypothesis at a
+   time; the failing test case is committed before the fix. Re-run f16/q8 controls with every change.
+3. E2E verification on the full model — minimal-window policy chosen by the operator (2026-12-28):
+   unit tests run "dry" with the live server up; the engine-down window is kept as short as possible
+   (~45 min total). One down-window per build: loop all nine modes sequentially with the engine's own
+   CLI (`build/bnk run --kv-type X --tokens-file ... --mtp ...` — MTP on, since speculation is where the
+   live corruption surfaced), each arm answering the quick battery: the 6 short factual/copy prompts,
+   one ~16k-token exact-needle prompt, and the per-round acceptance rate (from the run timings)
+   compared to the f16 and f16-rerun arms. A mode is "works" iff battery outputs are coherent,
+   needle exact, and acceptance is within ~10 points of f16. The heavier `kv_long.sh` KL/top-1 table
+   (2 texts x {8k,32k} x modes) is explicitly deferred: run it later, on demand, only for modes that
+   passed smoke, if deeper quality evidence is wanted. Record whatever ran in a small table under
    `bench/kv/`.
 4. `~/models/tools/bnk_kv_smoke.py`: the serve.sh-level battery already used by hand (6 short questions,
    43k-token exact needle, acceptance-rate sanity from server timings) so a future engine bump can
@@ -98,10 +120,20 @@ prefill `bnkv_freeze_from_f32` / staged dequant), at Flash-Next shapes, or with 
 
 - Hardware: 2x V100-32GB (sm_70). Unit tests must fit ~1 GiB VRAM and run while the serve.sh config runs.
 - The live serve.sh config hosts the operator's session; every full-model run stops it (~2.5 min reload).
-  Batch all E2E arms into one engine-down window per build (kv_long.sh style loop, one process per mode,
-  sequential, GPU free only while the server is stopped).
+  Operator-set budget: keep the down window minimal (~45 min) — the per-mode quick battery loop above,
+  not the full kv_long matrix. All arms batched into one window, sequential, GPUs free only while the
+  server is stopped; end of window = rebuild + restart serve.sh on the verified mode.
+- Binary consistency: everything (controls, E2E arms, reference dumps) runs on binaries built from the
+  `kv-modes-qwen4exp` branch in the existing cmake tree; f16 dumps are only comparable within one
+  build. Acceptance includes promoting that rebuilt binary to production (the live conf already points
+  at `build/bnk`, so promotion = rebuild at the end of the E2E window; run.sh never rebuilds an
+  existing binary, rebuild with cmake explicitly).
 - Build: existing cmake tree (`cmake --build build`), new target in top-level `CMakeLists.txt` next to
   `test_bnkv`.
+- If stage 1 passes everywhere, root-cause moves to the engine-integration regime without changing the
+  E2E plan: `kv_xray_capture` per-layer diffs f16-vs-bnkv, `BNK_NO_QSA` / `BNK_BNKV_TAU` /
+  `BNK_QSA_NO_GQA` sweeps and 43k `bnk nll` arms (the live-failure depth), with the spec-rewind arm of
+  stage 1 extended toward multi-slot windows and park/resume churn.
 - Never scan weight dirs; read only GGUF headers. Warm the GPU before comparing latencies; correctness
   gates are not latency-sensitive.
 
