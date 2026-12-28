@@ -702,6 +702,16 @@ int main(int argc, char ** argv) {
             total += outs[i].size() - 1;
         }
         const auto & tm = eng.times;
+        // per-conversation drafting stats (the same counters run prints): the KV battery's coherence table
+        for (int i = 0; i < n; ++i) {
+            const auto & gs = gens[i]->stats;
+            printf("stats[%d]: %lld rounds, %.2f tokens/round, drafts accepted %lld/%lld"
+                   " (lookup %lld/%lld in %lld rounds, MTP %lld/%lld in %lld)\n",
+                   i, (long long) gs.rounds, (double) gs.emitted / std::max<int64_t>(1, gs.rounds),
+                   (long long) gs.accepted, (long long) gs.drafted,
+                   (long long) gs.lookup_accepted, (long long) gs.lookup_drafted, (long long) gs.lookup_rounds,
+                   (long long) gs.mtp_accepted, (long long) gs.mtp_drafted, (long long) gs.mtp_rounds);
+        }
         printf("prefill %d prompts in %.1f ms\n", n, p1 - p0);
         printf("decode %s: %zu tokens in %.1f ms (%.2f tok/s total, %.2f per conversation); %lld forwards; "
                "expert misses %.2f%% (%.2f per forward)\n", solo ? "one after another" : pipe ? "in two lanes" : "batched", total, t3 - t2,
