@@ -7,7 +7,13 @@
 // window at 2048 -> reject tail -> re-store C over 2052..2055 -> decode at 2056 in one harness,
 // and compares against a no-spec control (same sequence, committed rows stored once). mean-<mode>-spec
 // freezes mu at 512 while rejectable spec rows are in the buffer, then rewinds. Both gated with the
-// mode's own gate; -hkv2 variants are expected-red regression data for the GQA-12 dispatch bug.
+// mode's own gate. Outcome 2026-12-28: all rewind variants (enginepath AND invalidate) passed
+// BIT-EXACT at hkv3; their -hkv2 variants also came green, NOT expected-red — the GQA-12 dispatch
+// bug is common-mode to spec and control and cancels in the spec-vs-control differential (they
+// remain regression data). The mean arms did come red where mu pollution exceeds the gate
+// (bnkv6/bnkv5 at hkv3, all five at -hkv2). truncate-<mode> stores a spec window then decodes
+// at the truncated pos0 with NOTHING re-stored; passes gate for all modes (bnko bit-exact;
+// ultra/E8 lose ~1e-4..2e-3 from exact-ring eviction by the abandoned rows).
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -320,7 +326,9 @@ bool bnkv_sparse_case(const std::string & name, const char * mode, int kv_m, int
 // no-speculation control that stored the committed rows directly in a fresh harness.
 // spec=false is the control; spec=true replays the window, optionally calling
 // bnkv_cache_invalidate_from(2052) (`-invalidate`, reference-intended) or skipping it
-// (`-enginepath`, what the engine does today).
+// (`-enginepath`, what the engine does today). Vacuity probe (2026-12-28, not an arm): with
+// the tail C rows left entirely unstored, the pair separates by relL2 0.047 at hkv3 / 0.025
+// at hkv2, so the rewound positions are genuinely read and relL2=0 below is real self-healing.
 std::vector<float> run_rewind_arm(int kv_m, int hkv, bool spec, bool invalidate) {
     constexpr int N = 2048, SW = 8;  // committed 4, replaced tail SW/2 = 4
     constexpr int nfz = kBnkvMeanWarmup;
@@ -412,6 +420,91 @@ bool bnkv_rewind_case(const std::string & name, const char * mode, int kv_m, int
                       double rel_gate, double cos_gate) {
     auto ctrl = run_rewind_arm(kv_m, hkv, false, false);
     auto got = run_rewind_arm(kv_m, hkv, true, invalidate);
+    return compare_case(name, mode, got, ctrl, rel_gate, cos_gate);
+}
+
+// ---- Commit-truncate arms: rejected rows NEVER re-stored ------------------------------
+// The engine's commit-truncate situation: prefix [0,2048) stored, a T=8 spec window lands at
+// pos 2048 (rows B), the whole window is rejected, NOTHING is re-stored, and the next real
+// token decodes at pos0=2048 — stale B rows/cold-LRU tags/local-ring slots for 2048..2055 sit
+// beyond the committed end while decode reads keys for positions < 2049. Control: same staged
+// sequence, window never stored, decode at the identical pos0=2048. Unlike the rewind arms
+// (where the tail is always re-stored), this pins whether anything beyond pos0 is ever read.
+// Non-vacuity of the pair: probe-run 2026-12-28 decoded the same pair at pos0=2052 instead,
+// where rows 2048..2051 are in range (window stored vs never stored): relL2 0.0420/0.0420/
+// 0.0420/0.0421/0.0419 for bnkv/bnkv3/bnko/bnkv6/bnkv5 — those cells ARE read the moment pos0
+// claims them, so small relL2 at pos0=2048 means in-range-bounded reads, not dead state.
+// Observation: ultra/E8 arms are NOT bit-exact (6.6e-5..1.8e-3, gate-pass): the abandoned
+// window's local-ring stores (pos%64 slots) overwrite the exact FP16 ring entries of the
+// committed rows 64 earlier (1984..1991), downgrading those reads to the lossier cold path
+// (Q8ResC / E8 cells). bnko is bit-exact because its ring and cold cache are both exact FP16.
+std::vector<float> run_truncate_arm(int kv_m, int hkv, bool spec, int dec_pos) {
+    constexpr int N = 2048, SW = 8;
+    constexpr int nfz = kBnkvMeanWarmup;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    // Host rows: [0,N) prefix, B window [N,N+SW), plus a spare raw decode row at index N+SW
+    // (it is STORED at dec_pos, wherever that sits, but never at its array index).
+    std::vector<float> k((size_t) (N + SW + 1) * hkv * D), v(k.size());
+    for (auto * b : {&k, &v})
+        for (size_t i = 0; i < b->size(); ++i) (*b)[i] = normal(rng) * (i % D % 37 == 0 ? 8.f : 1.f);
+    std::vector<float> qpf((size_t) nfz * H * 2 * D), qd((size_t) H * 2 * D);
+    for (float & f : qpf) f = normal(rng);
+    for (float & f : qd) f = normal(rng);
+
+    BnkvHarness h(kv_m, 1, H, hkv, D, N + SW);  // cells [0,2056)
+    DevBuf<float> dk, dv, qfull_pf, q_pf, qfull_d, q_d, norm, out;
+    DevBuf<int32_t> sel, n_sel;
+    DevBuf<int> zero, pos_mid, pos_dec;
+    upload(dk, k);
+    upload(dv, v);
+    upload(qfull_pf, qpf);
+    upload(qfull_d, qd);
+    upload(norm, std::vector<float>(D, 1.f));
+    zero.alloc(1);
+    upload(pos_mid, std::vector<int>{nfz});
+    upload(pos_dec, std::vector<int>{dec_pos});
+    q_pf.alloc((size_t) nfz * H * D);
+    q_d.alloc((size_t) H * D);
+    out.alloc(q_d.n);
+
+    attn_prep_bnkv(qfull_pf.p, dk.p, norm.p, norm.p, q_pf.p, nfz, H, hkv, D, sh.n_rot, sh.rope_base,
+                   zero.p, sh.eps, nullptr);
+    if (h.lb.needs_dequant_prefill()) {
+        bnkv_freeze_from_f32(q_pf.p, dk.p, dv.p, h.lb, H, hkv, D, kBnkvSinks, nfz, nullptr, 0, 0, 0, sh.n_rot);
+        h.lb.mu_frozen = true;
+    }
+    attn_prep_bnkv(nullptr, dk.p + (size_t) nfz * hkv * D, nullptr, norm.p, nullptr, N + SW - nfz, 0,
+                   hkv, D, sh.n_rot, sh.rope_base, pos_mid.p, sh.eps, nullptr);
+    attn_prep_bnkv(qfull_d.p, dk.p + (size_t) (N + SW) * hkv * D, norm.p, norm.p, q_d.p, 1, H, hkv, D,
+                   sh.n_rot, sh.rope_base, pos_dec.p, sh.eps, nullptr);
+    bnkv_store_kv(dk.p, dv.p, h.lb, N, hkv, D, nullptr, 0, nullptr);
+    if (!h.lb.mu_frozen && N >= nfz) {
+        bnkv_freeze_mean_and_repack(h.lb, hkv, D, kBnkvSinks, nfz, N, nullptr);
+        h.lb.mu_frozen = true;
+    }
+    if (spec) {
+        // The rejected window: stored at 2048..2055, then abandoned. No invalidate, no re-store.
+        bnkv_store_kv(dk.p + (size_t) N * hkv * D, dv.p + (size_t) N * hkv * D, h.lb, SW, hkv, D,
+                      nullptr, N, nullptr);
+    }
+    // The real next token, stored AT dec_pos (overwrites cell 2048/2052), then decode there.
+    bnkv_store_kv(dk.p + (size_t) (N + SW) * hkv * D, dv.p + (size_t) (N + SW) * hkv * D, h.lb, 1,
+                  hkv, D, nullptr, dec_pos, nullptr);
+    selection(sel, n_sel, dec_pos, 1, 7);
+    bnkv_sparse_decode(q_d.p, h.lb, qfull_d.p, sel.p, n_sel.p, out.p, 1, H, hkv, D, sh.ratio,
+                       sh.top_blocks, true, nullptr, dec_pos, scale, h.sc, nullptr,
+                       BnkvBias{nullptr, 0, false, 0, true});
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<float> o(out.n);
+    CUDA_CHECK(cudaMemcpy(o.data(), out.p, out.n * sizeof(float), cudaMemcpyDeviceToHost));
+    return o;
+}
+
+bool bnkv_truncate_case(const std::string & name, const char * mode, int kv_m, int hkv,
+                        double rel_gate, double cos_gate) {
+    auto ctrl = run_truncate_arm(kv_m, hkv, false, 2048);
+    auto got = run_truncate_arm(kv_m, hkv, true, 2048);
     return compare_case(name, mode, got, ctrl, rel_gate, cos_gate);
 }
 
@@ -570,6 +663,11 @@ int main(int argc, char ** argv) {
             if ((mean + " mode=" + g.mode).find(filter) != std::string::npos) {
                 ++ran;
                 if (!bnkv_mean_case(mean, g.mode, g.kv_m, hkv, g.rel, g.cos)) ++failed;
+            }
+            const std::string tr = "truncate-" + std::string(g.mode) + sfx;
+            if ((tr + " mode=" + g.mode).find(filter) != std::string::npos) {
+                ++ran;
+                if (!bnkv_truncate_case(tr, g.mode, g.kv_m, hkv, g.rel, g.cos)) ++failed;
             }
         }
     }
