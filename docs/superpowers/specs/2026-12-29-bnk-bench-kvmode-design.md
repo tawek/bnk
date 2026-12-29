@@ -1,4 +1,4 @@
-# `bnk bench` — per-mode KV performance matrix in one process (design, 2026-12-29)
+# `bnk-bench` — per-mode KV performance matrix in one process (design, 2026-12-29)
 
 ## Intent and why
 
@@ -6,8 +6,9 @@ The operator wants, per `--kv-type`, the numbers that decide whether the compact
 formats earn their keep on qwen4exp: how much KV a real 4-conversation production
 setup allocates, how fast a 64k prefill runs, and how fast decode runs at 64k
 depth. Doing this with one process per mode restarts the engine 10 times (the
-thing the operator explicitly asked to stop). A new `bnk bench` subcommand builds
-and tears down the Engine in one process, mode by mode.
+thing the operator explicitly asked to stop). A new standalone binary
+**`bnk-bench`** (the llama-bench analogue, operator's naming) builds and tears
+down the Engine in one process, mode by mode.
 
 Correctness E2E (the earlier plan's Task 7 battery) is deferred by the operator;
 this bench is the next measurement.
@@ -67,16 +68,24 @@ this bench is the next measurement.
 
 ### Command
 
+New standalone target `bnk-bench` (CMake target beside `bnk`, source
+`tools/bnk_bench.cpp`, links `bnk_core`; its own small arg loop over the shared
+EngineOptions fields). One shared-code touch: the architecture factory
+`make_engine` (bnk_main.cpp:89) moves verbatim into a shared TU (e.g.
+`tools/make_engine.cpp` + header) so both binaries build engines identically —
+a move, not a behavior change, for `bnk`.
+
 ```
-bnk bench --model M.gguf --kv-types f16,f16r,q8,fp8,nvfp4,bnkv,bnkv3,bnko,bnkv6,bnkv5 \
-          [--tokens-file 64k.ids] [--bench-prefill 65536] [--bench-decode 4096] \
-          [all normal engine flags: --ctx --slots --gpus --mtp --draft ...]
+bnk-bench --model M.gguf --kv-types f16,f16r,q8,fp8,nvfp4,bnkv,bnkv3,bnko,bnkv6,bnkv5 \
+          [--tokens-file 64k.ids] [--prefill 65536] [--decode 4096] \
+          [normal engine flags: --ctx --slots --gpus --mtp --draft ...]
 ```
 
-Parse reuses the existing shared arg loop; `--kv-types` is a comma list
-(`kv_mode_parse` per entry). Missing values default as shown.
+Flags keep their short names (the `bench-` prefix is redundant in a standalone
+binary); `--kv-types` is a comma list (`kv_mode_parse` per entry). Missing values
+default as shown.
 
-### Per-mode body (`bench_one_mode`, tools/bnk_main.cpp)
+### Per-mode body (`bench_one_mode`, tools/bnk_bench.cpp)
 
 1. fresh Engine via the existing `load_engine()` helper with `opt.kv_mode = m`;
 2. after load: query `cudaMemGetInfo` before/after → measured VRAM footprint;
