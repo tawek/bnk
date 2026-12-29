@@ -734,6 +734,13 @@ void Engine::switch_kv_mode_realloc(int mode) {
         }
         s->cur_ = s->seqs_[0].get();
         s->cur_->used = true;
+        // the prompt arena was reserved at load for the first mode's carve; bnkv carves more (staged-prefill
+        // tiles), so re-reserve at the new mode's size and force a re-carve on the next prefill
+        if (s->opt_.prefill_chunk > 0) {
+            s->pf_arena_.shrink_to(0);
+            s->pf_arena_.reserve(s->prefill_arena_bytes(s->pf_big_), &s->budget_, "prompt buffers", true, vmem_bulk_piece());
+            s->pf_max_ = 0;
+        }
     }
 }
 
