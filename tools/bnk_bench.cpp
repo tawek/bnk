@@ -1,8 +1,8 @@
 // bnk-bench: per--kv-type performance matrix in ONE process (the llama-bench analogue for KV modes).
-// For each mode: build a fresh Engine through the production load path, measure the VRAM footprint of the
-// load (4 conversation slots at the production ctx by default), time a long prefill and a greedy decode at
-// depth, destroy the Engine, next mode. Weights are re-staged per mode (they stay in the OS page cache);
-// the engine banner prints the KiB/token KV accounting during each load.
+// The model loads ONCE; per mode only the per-conversation KV state is rebuilt (Engine::switch_kv_mode_realloc,
+// weights stay resident), then a long prefill and a greedy decode at that depth are timed with production
+// MTP settings. The KiB/token column is the engine's own cell formula over the model config (engine.cpp's
+// load banner prints the same number, indexer included, for the first mode).
 //   bnk-bench --model M.gguf --tokens-file bench/kv/battery/prefill64k.ids
 //             [--kv-types f16,f16r,q8,fp8,nvfp4,bnkv,bnkv3,bnko,bnkv6,bnkv5]
 //             [--prefill 65536] [--decode 4096] [--out FILE] [normal engine flags...]
@@ -22,6 +22,7 @@
 #include "core/util.h"
 #include "engine/engine_api.h"
 #include "engine/generate.h"
+#include "kernels/bnkv.h"
 #include "kernels/ops.h"
 #include "make_engine.h"
 
@@ -78,6 +79,23 @@ static size_t vram_used_total(const std::vector<int> & devs) {
         if (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&free_b, &total) == cudaSuccess) used += total - free_b;
     }
     return used;
+}
+
+// engine.cpp's load-banner cell formula, from the config alone (indexer term included when present).
+static double kv_cell_kib(const Config & c, int mode) {
+    double cell = 0;
+    for (int il = 0; il < c.n_layer; ++il) {
+        if (!c.is_attn(il)) continue;
+        const bool bnkv = mode >= 4;
+        cell += bnkv ? (double) (bnkv_mode_k_row_bytes(mode, c.n_head_kv, c.head_dim) +
+                                 bnkv_mode_v_row_bytes(mode, c.n_head_kv, c.head_dim) + (size_t) c.n_head_kv * 4 +
+                                 bnkv_mode_kqh_row_bytes(mode, c.n_head_kv, c.head_dim) +
+                                 bnkv_mode_vqh_row_bytes(mode, c.n_head_kv, c.head_dim))
+                     : 2.0 * (double) c.n_head_kv * (double) kv_row_halves(c.head_dim) * (double) sizeof(half);
+        if (c.idx_dim > 0 && c.compress_ratio[il] > 0 && !getenv("BNK_NO_QSA"))
+            cell += (double) c.idx_dim * sizeof(half) + (double) c.idx_dim * sizeof(float) / (double) c.compress_ratio[il];
+    }
+    return cell / 1024.0;
 }
 
 int main(int argc, char ** argv) {
@@ -140,48 +158,69 @@ int main(int argc, char ** argv) {
     }
     std::vector<int32_t> prompt(tokens.begin(), tokens.begin() + prefill_n);
 
+    const std::vector<std::string> names = split_csv(types);
+    std::vector<int> modes;
+    for (const std::string & n : names) {
+        const int m = parse_kv_type(n);
+        if (m < 0) { fprintf(stderr, "bnk-bench: --kv-types: unknown type %s\n", n.c_str()); return 2; }
+        modes.push_back(m);
+    }
+    if (modes.empty()) { usage(); return 2; }
+
     FILE * out = out_path.empty() ? nullptr : fopen(out_path.c_str(), "w");
     auto emit = [&](const std::string & line) {
         printf("%s\n", line.c_str());
         fflush(stdout);
         if (out) { fprintf(out, "%s\n", line.c_str()); fflush(out); }
     };
-    char buf[512];
-    snprintf(buf, sizeof buf, "%-8s %12s %14s %14s %8s", "kv-type", "VRAM-load", "prefill", "decode", "accept");
+    char buf[640];
+    snprintf(buf, sizeof buf, "%-8s %9s %10s %12s %11s %11s %8s", "kv-type", "KiB/tok", "GiB@ctx", "GiB@ctx*slots", "VRAMused", "prefill", "decode");
     emit(buf);
-    snprintf(buf, sizeof buf, "%-8s %12s %14s %14s %8s", "", "GiB", "tok/s", "tok/s", "%");
+    snprintf(buf, sizeof buf, "%-8s %9s %10s %12s %11s %11s %8s", "", "", "", "", "GiB", "tok/s", "tok/s");
     emit(buf);
 
+    // The model loads ONCE, with the first mode; later modes only rebuild the KV state (weights resident).
+    EngineOptions o0 = opt;
+    o0.kv_mode = modes[0];
+    o0.kv8 = false;
+    std::unique_ptr<EngineApi> engp;
+    Engine * eng_q = nullptr;
+    try {
+        engp = make_engine(model, o0);
+        eng_q = dynamic_cast<Engine *>(engp.get());
+    } catch (const std::exception & e) {
+        fprintf(stderr, "bnk-bench: model load failed: %s\n", e.what());
+        return 1;
+    }
+    if (!eng_q) {
+        fprintf(stderr, "bnk-bench: kv-mode switching needs the qwen4exp Engine (this model builds a different engine)\n");
+        return 2;
+    }
+    EngineApi & eng = *engp;
+    const Config & c = eng.cfg();
+    const double ctx_gib = (double) opt.max_ctx / 1073741824.0;
+
     int failed = 0;
-    for (const std::string & name : split_csv(types)) {
-        const int m = parse_kv_type(name);
-        if (m < 0) {
-            fprintf(stderr, "bnk-bench: --kv-types: unknown type %s\n", name.c_str());
-            ++failed;
-            continue;
-        }
-        EngineOptions o = opt;
-        o.kv_mode = m;
-        o.kv8 = false;   // the mode enum carries q8 explicitly; kv8 is only the legacy alias
-        const size_t used_before = vram_used_total(o.gpus);
-        double load_ms = 0, pf_tps = 0, dc_tps = 0;
-        long long accepted = 0, drafted = 0;
+    for (size_t mi = 0; mi < names.size(); ++mi) {
+        const int m = modes[mi];
+        double pf_tps = 0, dc_tps = 0, acc = 0;
         int decoded = 0;
         bool ok = true;
         std::string err;
+        double switch_ms = 0;
         try {
-            const double t_load0 = now_ms();
-            auto engp = make_engine(model, o);
-            load_ms = now_ms() - t_load0;
-            EngineApi & eng = *engp;
-            const Config & c = eng.cfg();
+            if (mi > 0) {
+                const double ts = now_ms();
+                eng_q->switch_kv_mode_realloc(m);
+                switch_ms = now_ms() - ts;
+            }
             Generator gen(eng, eng.mtp(), gopt);
             const double t0 = now_ms();
             int tok = gen.prefill(prompt, SamplingParams{});
             const double t1 = now_ms();
             pf_tps = prompt.size() / ((t1 - t0) / 1000);
             const double t2 = now_ms();
-            int n = 1;   // the prefill's first token
+            int n = 1;
             int last = tok;
             while (n <= decode_n && last != c.eos_token) {
                 bool progressed = false;
@@ -196,26 +235,26 @@ int main(int argc, char ** argv) {
             const double t3 = now_ms();
             decoded = n - 1;
             dc_tps = decoded / ((t3 - t2) / 1000);
-            accepted = gen.stats.accepted;
-            drafted = gen.stats.drafted;
+            acc = gen.stats.drafted > 0 ? 100.0 * (double) gen.stats.accepted / (double) gen.stats.drafted : 0.0;
         } catch (const std::exception & e) {
             ok = false;
             err = e.what();
         }
-        const size_t used_after = vram_used_total(o.gpus);
-        const double load_gib = (double) (used_after > used_before ? used_after - used_before : 0) / 1073741824.0;
+        const double used_gib = (double) vram_used_total(o0.gpus) / 1073741824.0;
+        const double kib = kv_cell_kib(c, m);
         if (!ok) {
             ++failed;
-            snprintf(buf, sizeof buf, "%-8s %12s  FAILED: %s (load %.0f ms)", name.c_str(), "-", err.c_str(), load_ms);
+            snprintf(buf, sizeof buf, "%-8s %9.2f %10.2f %12.2f %11.2f  FAILED: %s", names[mi].c_str(), kib, kib * 1024.0 * ctx_gib,
+                     kib * 1024.0 * ctx_gib * std::max(1, opt.slots), used_gib, err.c_str());
             emit(buf);
-            fprintf(stderr, "bnk-bench: mode %s failed: %s\n", name.c_str(), err.c_str());
+            fprintf(stderr, "bnk-bench: mode %s failed: %s\n", names[mi].c_str(), err.c_str());
+            // a failed switch can leave the engine in the new mode's state; the next switch always reallocs anyway
         } else {
-            const double acc = drafted > 0 ? 100.0 * (double) accepted / (double) drafted : 0.0;
-            snprintf(buf, sizeof buf, "%-8s %12.2f %14.1f %14.2f %7.1f%%  (load %.0f ms, decoded %d)", name.c_str(),
-                     load_gib, pf_tps, dc_tps, acc, load_ms, decoded);
+            snprintf(buf, sizeof buf, "%-8s %9.2f %10.2f %12.2f %11.2f %11.1f %8.2f  accept %.1f%% (kv-switch %.0f ms, decoded %d)",
+                     names[mi].c_str(), kib, kib * 1024.0 * ctx_gib, kib * 1024.0 * ctx_gib * std::max(1, opt.slots), used_gib, pf_tps, dc_tps, acc, switch_ms, decoded);
             emit(buf);
         }
-        std::this_thread::sleep_for(std::chrono::seconds(2));   // let the driver reclaim the freed blocks
+        std::this_thread::sleep_for(std::chrono::seconds(1));
     }
     if (out) fclose(out);
     return failed ? 1 : 0;

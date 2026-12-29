@@ -703,6 +703,40 @@ void Engine::load_stage(const std::string & path, const EngineOptions & opt) {
                 (int) seqs_.size(), ck / 1048576.0);
 }
 
+// Bench support (bnk-bench): rebuild only the per-conversation KV state for a new kv-type, keeping the
+// loaded weights resident. Every stage reallocates its seqs (plane sizes follow kv_mode() in alloc_seq);
+// forward and commit graphs embed the old seq buffers, so they are destroyed with the seqs.
+void Engine::switch_kv_mode_realloc(int mode) {
+    drop_parked_all();
+    opt_.kv_mode = mode;
+    opt_.kv8 = false;
+    kv_set_mode(mode);
+    for (Engine * s = this; s; s = s->next_.get()) {
+        DeviceScope ds(s->dev_);
+        CUDA_CHECK(cudaStreamSynchronize(s->st_));
+        const int nslots = std::max(1, (int) s->seqs_.size());
+        for (auto & q : s->seqs_) {
+            for (auto & k : q->ckpts) ck_free(k.host);
+            for (auto & gl : q->commit_graphs) for (auto & gm : gl) for (auto & g : gm) if (g) cudaGraphExecDestroy(g);
+        }
+        s->seqs_.clear();
+        for (auto & kv : s->fwd_graphs_) if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+        s->fwd_graphs_.clear();
+        if (kv_bnkv()) {
+            const Config & c = s->model_.cfg;
+            const int W = kMaxWindow;
+            s->bnkv_sc_buf_.alloc(bnkv_scratch_bytes(W, c.n_head, c.n_head_kv, c.head_dim, s->opt_.max_ctx, kv_bnkv_zh()));
+            bnkv_scratch_bind(s->bnkv_sc_, s->bnkv_sc_buf_.p, W, c.n_head, c.n_head_kv, c.head_dim, s->opt_.max_ctx, kv_bnkv_zh());
+        }
+        for (int i = 0; i < nslots; ++i) {
+            s->seqs_.push_back(std::make_unique<Seq>());
+            s->alloc_seq(*s->seqs_.back());
+        }
+        s->cur_ = s->seqs_[0].get();
+        s->cur_->used = true;
+    }
+}
+
 void Engine::alloc_seq(Seq & q) {
     const Config & c = model_.cfg;
     const int W = kMaxWindow, C = c.conv_channels(), HC = c.hc_dim();
