@@ -713,10 +713,10 @@ void Engine::switch_kv_mode_realloc(int mode) {
     kv_set_mode(mode);
     for (Engine * s = this; s; s = s->next_.get()) {
         DeviceScope ds(s->dev_);
-        CUDA_CHECK(cudaStreamSynchronize(s->st_));
+        CUDA_CHECK(cudaDeviceSynchronize());   // every stream (commit/side/la workers' enqueued work included): checkpoint copies and commit graphs may still reference the seqs being freed
         const int nslots = std::max(1, (int) s->seqs_.size());
         for (auto & q : s->seqs_) {
-            for (auto & k : q->ckpts) ck_free(k.host);
+            for (auto & k : q->ckpts) s->ck_free(k.host);
             for (auto & gl : q->commit_graphs) for (auto & gm : gl) for (auto & g : gm) if (g) cudaGraphExecDestroy(g);
         }
         s->seqs_.clear();
