@@ -293,6 +293,7 @@ int32_t Generator::start(const std::vector<int32_t> & prompt, const SamplingPara
             orig_progress(seg_base + done, fresh_total);
         };
     }
+    if (orig_progress) orig_progress(0, fresh_total);   // the fresh-token total is known now; report it before the first chunk
     for (size_t cp : cps) {
         const double a = now_ms();
         eng_.prefill(std::vector<int32_t>(prompt.begin() + from, prompt.begin() + cp));
