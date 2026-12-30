@@ -317,7 +317,6 @@ private:
     void pinned_give(uint8_t * p, size_t cap);
     void drop_parked(size_t idx);
     uint64_t park_slot(int slot, uint64_t keep_id, bool move_ckpts);
-    size_t kv_fixed_bytes_stage(const Stage & sp) const;   // internal: the fixed part of one stage's cost
     void restore_parked(uint64_t id);
     void fork_parked(uint64_t id, int pos);
     void fork_slot(int src, int pos);

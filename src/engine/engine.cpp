@@ -2433,35 +2433,29 @@ size_t Engine::kv_bytes_mapped() const {
 
 std::vector<size_t> Engine::kv_stage_limits() const {
     std::vector<size_t> out;
-    for (const Engine * s = this; s; s = s->next_.get()) out.push_back(s->budget_.limit());
+    for (const Engine * s = this; s; s = s->next_.get()) {
+        // sync only refreshes the cached limit from the driver's free memory (lazy outside-budget
+        // allocations shrink the real pool); it does not change engine state.
+        const_cast<Engine *>(s)->budget_.sync();
+        out.push_back(s->budget_.limit());
+    }
     return out;
 }
 
 std::vector<size_t> Engine::kv_stage_conv_bytes(size_t tokens) const {
     // mirrors map_ctx() per stage: cells grow in kCtxStep steps and every elastic buffer maps
     // vmem_round(bytes) (the indexer pool keeps its +1 row), plus the drafter's own context on its stage.
-    // The fixed part is the per-seq buffers allocated once at load and not grown with the conversation
-    // (GDN conv/state and their pipeline shadow copies, bnkv means and recent-token caches); they sit
-    // outside the elastic pool, so charging them per admitted conversation is deliberate conservatism.
+    // The cost is the elastic growth only: the per-seq fixed buffers (GDN conv/state and their pipeline
+    // shadow copies, bnkv means and recent-token caches) are allocated once at load for every seq,
+    // outside the budget, and the budget limit is already derived net of them from the driver's free
+    // memory. Charging them again per admitted conversation double-counts them and serializes
+    // conversations whose elastic footprints fit easily.
     const size_t target =
         tokens == 0 ? 0 : std::min<size_t>((size_t) opt_.max_ctx, (tokens + kCtxStep - 1) / kCtxStep * kCtxStep);
     const bool bnkv = kv_bnkv(), zh = kv_bnkv_zh();
     std::vector<size_t> out;
     for (const Engine * s = this; s; s = s->next_.get()) {
         size_t b = 0;
-        if (!s->seqs_.empty()) {
-            const Seq & q = *s->seqs_[0];
-            for (const auto & x : q.conv_buf) b += x.n * sizeof(float);
-            for (const auto & x : q.ssm_state) b += x.n * sizeof(float);
-            for (const auto & x : q.conv_shadow) b += x.n * sizeof(float);
-            for (const auto & x : q.ssm_shadow) b += x.n * sizeof(float);
-            for (const auto & x : q.bnkv_mu_k) b += x.n * sizeof(float);
-            for (const auto & x : q.bnkv_mu_v) b += x.n * sizeof(float);
-            for (const auto & x : q.bnkv_cache_k) b += x.n * sizeof(half);
-            for (const auto & x : q.bnkv_cache_v) b += x.n * sizeof(half);
-            for (const auto & x : q.bnkv_cache_tag) b += x.n * sizeof(int32_t);
-            for (const auto & x : q.bnkv_cache_stamp) b += x.n * sizeof(uint32_t);
-        }
         const Config & c = s->cfg();
         for (int st : s->states_) {
             const int il = s->phys_[st];

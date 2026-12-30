@@ -182,34 +182,21 @@ size_t ChonkEngine::kv_bytes_mapped() const {
 
 std::vector<size_t> ChonkEngine::kv_stage_limits() const {
     std::vector<size_t> out;
-    for (const auto & sp : stages_) out.push_back(sp->budget.limit());
+    for (const auto & sp : stages_) {
+        sp->budget.sync();   // fresh driver free: lazy outside-budget allocations (graphs, scratch) shrink the real pool
+        out.push_back(sp->budget.limit());
+    }
     return out;
-}
-
-size_t ChonkEngine::kv_fixed_bytes_stage(const Stage & sp) const {
-    // the per-slot buffers allocated once at load and not grown with the conversation: the GDP conv/state
-    // snapshots and, in bnkv modes, the means and the fixed recent-token caches (the high-precision window).
-    // They sit outside the elastic pool (the pool limit is derived net of them at load), so charging them
-    // per admitted conversation is deliberate conservatism, on top of the safety margin.
-    size_t b = 0;
-    if (sp.slots.empty()) return 0;
-    const SlotState & sl = *sp.slots[0];
-    for (const auto & x : sl.conv) b += x.n * sizeof(float);
-    for (const auto & x : sl.ssm) b += x.n * sizeof(float);
-    for (const auto & x : sl.conv_win) b += x.n * sizeof(float);
-    for (const auto & x : sl.ssm_hist) b += x.n * sizeof(float);
-    for (const auto & x : sl.bnkv_mu_k) b += x.n * sizeof(float);
-    for (const auto & x : sl.bnkv_mu_v) b += x.n * sizeof(float);
-    for (const auto & x : sl.bnkv_cache_k) b += x.n * sizeof(half);
-    for (const auto & x : sl.bnkv_cache_v) b += x.n * sizeof(half);
-    for (const auto & x : sl.bnkv_cache_tag) b += x.n * sizeof(int32_t);
-    for (const auto & x : sl.bnkv_cache_stamp) b += x.n * sizeof(uint32_t);
-    return b;
 }
 
 std::vector<size_t> ChonkEngine::kv_stage_conv_bytes(size_t tokens) const {
     // mirrors ensure_ctx() per stage: context grows in 4096-token chunks and every elastic buffer maps
-    // vmem_round(target * row) bytes, so a stage's cost of a conversation is this sum
+    // vmem_round(target * row) bytes, so a stage's cost of a conversation is this sum. The cost is the
+    // elastic growth only: the per-slot fixed buffers (GDP conv/state snapshots, bnkv means and recent-token
+    // caches) are allocated once at load for every slot, outside the budget, and the budget limit is already
+    // derived net of them from the driver's free memory. Charging them again per admitted conversation
+    // double-counts them (about 0.33 GiB per conversation on stage 1 here) and serializes conversations
+    // whose elastic footprints fit easily.
     const bool bnkv = kv_bnkv(), zh = kv_bnkv_zh();
     const size_t target = tokens == 0 ? 0 : std::min<size_t>((size_t) opt_.max_ctx, (tokens + 4095) / 4096 * 4096);
     const size_t k_r = vmem_round(bnkv ? target * bnkv_mode_k_row_bytes(kv_mode(), 1, cfg_.head_dim)
@@ -223,7 +210,7 @@ std::vector<size_t> ChonkEngine::kv_stage_conv_bytes(size_t tokens) const {
     std::vector<size_t> out;
     for (size_t si = 0; si < stages_.size(); ++si) {
         const Stage & sp = *stages_[si];
-        size_t b = kv_fixed_bytes_stage(sp);
+        size_t b = 0;
         for (const auto & blk : sp.W.blocks)
             if (blk.mixer == '*')
                 b += k_r + v_r + kqh_r + vqh_r + 2 * sc_r + (blk.idx_wq.valid() ? ik_r : 0);
