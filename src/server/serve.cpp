@@ -447,60 +447,82 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
         // reader through the next checkpoint segment, even after retirement.
         eng.set_busy(busy_slots(active, shown));
     };
-    // ---- Static admission control. The capacity is the KV budget pool (summed over GPUs) times a safety
-    // margin, in bytes. Every admitted request reserves its worst case up front -- the engine's own cost
-    // function for a conversation of prompt + max_tokens cells (a fixed per-conversation allocation plus the
-    // length-dependent KV growth) -- and keeps the reservation until it finishes, so the admitted set can
-    // never cross the capacity mid-generation and no client sees a memory error.
-    // There is no fixed concurrency count: how many run at once falls out of the arithmetic for their sizes.
-    // Engines without budget accounting (kv_budget_total() == 0, or no cost known and nothing resident to
-    // estimate from) admit by free slot alone, as before.
-    const double kv_safety = getenv("BNK_KV_SAFETY") ? atof(getenv("BNK_KV_SAFETY")) : 0.90;
+    // ---- Static admission control, per stage. The capacity of each stage is its KV budget-pool limit
+    // times a safety margin, in bytes. Every admitted request reserves its worst case up front -- the
+    // engine's own per-stage cost function for a conversation of prompt + max_tokens cells (a fixed
+    // per-conversation allocation plus the length-dependent KV growth) -- and keeps the reservation until
+    // it finishes, so the admitted set can never cross any stage's capacity mid-generation and no client
+    // sees a memory error. There is no fixed concurrency count: how many run at once falls out of the
+    // arithmetic for their sizes. The gate is front-only (head-of-line waiting is deliberate: while the
+    // front waits, actives only drain, so it eventually fits and no smaller request can starve it).
+    // Engines without budget accounting (empty stage vectors) admit by free slot alone, as before.
+    double kv_safety = 0.90;
+    if (const char * env = getenv("BNK_KV_SAFETY")) {
+        const double want = atof(env);
+        kv_safety = kv_clamp_safety(want);
+        if (kv_safety != want)
+            fprintf(stderr, "bnk: serve: BNK_KV_SAFETY=%s clamped to %.2f (valid range is (0, 1])\n", env, kv_safety);
+    }
     bool kv_logged = false;
-    auto capacity_bytes = [&]() -> size_t {
-        const size_t total = eng.kv_budget_total();
-        if (!total) return std::numeric_limits<size_t>::max();
-        if (!kv_logged) {
-            kv_logged = true;
-            fprintf(stderr, "bnk: serve: KV admission budget %.2f GiB x %.2f = %.2f GiB (a %zu-token conversation costs %.2f GiB)\n",
-                    total / 1073741824.0, kv_safety, (double) total * kv_safety / 1073741824.0,
-                    (size_t) 262144, eng.kv_conv_bytes(262144) / 1073741824.0);
-        }
-        return kv_capacity_bytes(total, kv_safety);
-    };
-    auto conv_cost = [&](size_t tokens) -> size_t {
-        if (const size_t c = eng.kv_conv_bytes(tokens)) return c;
-        // the engine does not price conversations: estimate the per-token cost at runtime from the
-        // resident slots (their mapped bytes per history token); 0 = still unknown (admission by slot)
-        size_t per = 0;
-        for (auto & a : active) {
-            eng.select(a->slot);
-            const int p = eng.pos();
-            if (p > 0) per = std::max(per, eng.kv_mapped_slot(a->slot) / (size_t) p);
-        }
-        return per * tokens;
-    };
-    auto reserved_bytes = [&]() -> size_t {
-        size_t r = 0;
-        for (auto & a : active) r += conv_cost(a->prompt.size() + (size_t) a->max_tokens);
-        return r;
-    };
+    bool kv_slot_only_logged = false;
     std::string held_id;   // the queued request last reported as waiting for budget (log once per request)
     auto fits_admission = [&](const Json & req) -> bool {
         if ((int) active.size() >= n_slots) return false;
         if (active.empty()) return true;   // a single oversized request still gets its turn (best effort)
-        const size_t cap = capacity_bytes();
-        if (cap == std::numeric_limits<size_t>::max()) return true;
-        const size_t need = conv_cost(req["prompt"].a.size() + (size_t) req["max_tokens"].num(1024));
-        const size_t res = reserved_bytes();
-        if (kv_admission_fits(res, need, cap)) return true;
-        const std::string id = req["id"].str();
-        if (id != held_id) {
-            held_id = id;
-            fprintf(stderr, "bnk: serve: holding %s for KV budget (reserved %.2f + %.2f > capacity %.2f GiB)\n",
-                    id.c_str(), res / 1073741824.0, need / 1073741824.0, cap / 1073741824.0);
+        try {
+            const std::vector<size_t> limits = eng.kv_stage_limits();
+            const std::vector<size_t> need_stage =
+                eng.kv_stage_conv_bytes(kv_reservation_tokens(req["prompt"].a.size(), (long long) req["max_tokens"].num(1024),
+                                                             (size_t) eng.max_ctx()));
+            if (limits.empty() || need_stage.size() != limits.size()) {
+                if (!kv_slot_only_logged) {
+                    kv_slot_only_logged = true;
+                    fprintf(stderr, "bnk: serve: this engine reports no KV budget accounting; admission is by free slot only\n");
+                }
+                return true;
+            }
+            std::vector<size_t> cap(limits.size());
+            for (size_t i = 0; i < limits.size(); ++i) cap[i] = kv_capacity_bytes(limits[i], kv_safety);
+            if (!kv_logged) {
+                kv_logged = true;
+                size_t total_limit = 0, total_cap = 0;
+                for (const size_t l : limits) total_limit += l;
+                for (const size_t c : cap) total_cap += c;
+                fprintf(stderr, "bnk: serve: KV admission budget %zu stage(s), %.2f GiB pool x %.2f = %.2f GiB (a %zu-token conversation costs %.2f GiB)\n",
+                        limits.size(), total_limit / 1073741824.0, kv_safety, total_cap / 1073741824.0,
+                        (size_t) eng.max_ctx(), eng.kv_conv_bytes(eng.max_ctx()) / 1073741824.0);
+            }
+            std::vector<size_t> reserved(limits.size(), 0);
+            for (const auto & a : active) {
+                const std::vector<size_t> cost =
+                    eng.kv_stage_conv_bytes(kv_reservation_tokens(a->prompt.size(), a->max_tokens, (size_t) eng.max_ctx()));
+                if (cost.size() != limits.size()) return true;   // cost model changed shape: do not gate on it
+                for (size_t i = 0; i < limits.size(); ++i) reserved[i] = kv_saturating_add(reserved[i], cost[i]);
+            }
+            if (kv_admission_fits_all(reserved, need_stage, cap)) {
+                held_id.clear();
+                return true;
+            }
+            const std::string id = req["id"].str();
+            if (id != held_id) {
+                held_id = id;
+                size_t tightest = 0;
+                for (size_t i = 1; i < limits.size(); ++i)
+                    if (cap[i] > 0 && cap[i] - std::min(cap[i], reserved[i]) < cap[tightest] - std::min(cap[tightest], reserved[tightest]))
+                        tightest = i;
+                fprintf(stderr, "bnk: serve: holding %s for KV budget (stage %zu reserved %.2f + %.2f > capacity %.2f GiB)\n",
+                        id.c_str(), tightest, reserved[tightest] / 1073741824.0, need_stage[tightest] / 1073741824.0,
+                        cap[tightest] / 1073741824.0);
+            }
+            return false;
+        } catch (const std::exception & e) {
+            // The gate must never kill the server loop: a throwing cost query degrades to slot-only admission.
+            if (!kv_slot_only_logged) {
+                kv_slot_only_logged = true;
+                fprintf(stderr, "bnk: serve: KV admission check failed (%s); admitting by free slot\n", e.what());
+            }
+            return true;
         }
-        return false;
     };
     // reads one request's prompt into a free slot (the others wait meanwhile); false = it failed or ended at once
     auto admit = [&](Json & req) -> bool {

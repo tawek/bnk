@@ -1,8 +1,10 @@
 // CPU-only: c++ -std=c++17 -Isrc tests/test_admission.cpp -o test_admission
 #include "server/admission.h"
 
+#include <cmath>
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -53,6 +55,35 @@ int main() {
     check(!bnk::kv_admission_fits(reserved, two_gib, cap), "the fifth reservation waits");
     reserved -= two_gib;   // one generation finishes and releases its reservation
     check(bnk::kv_admission_fits(reserved, two_gib, cap), "after a release the fifth fits");
+
+    // Per-stage checks: a reservation that fits the SUMMED pool but not the tight stage must not fit
+    // (regression test: admission used to compare sums, which is unsound for unbalanced stages).
+    {
+        const std::vector<size_t> cap{9 * gib, 1 * gib};            // stage 1 is tight
+        const std::vector<size_t> reserved{1 * gib, 600 * (gib / 1024)};
+        const std::vector<size_t> need{1 * gib, 600 * (gib / 1024)};   // sum fits 10 GiB, stage 1 does not
+        check(!bnk::kv_admission_fits_all(reserved, need, cap), "sum fits but tight stage rejects");
+        const std::vector<size_t> small{1 * gib, 100 * (gib / 1024)};
+        check(bnk::kv_admission_fits_all(reserved, small, cap), "fits on every stage admits");
+        check(!bnk::kv_admission_fits_all({1, 2}, {1}, {3, 3}), "shape mismatch fails closed");
+        check(bnk::kv_admission_fits_all({}, {}, {}), "no stages fits vacuously");
+    }
+
+    // Safety-margin clamping: the valid range is (0, 1]; junk falls back to the default.
+    check(bnk::kv_clamp_safety(0.90) == 0.90, "a valid margin passes through");
+    check(bnk::kv_clamp_safety(1.0) == 1.0, "the pool whole is allowed");
+    check(bnk::kv_clamp_safety(1.5) == 1.0, "over-pool clamps to 1");
+    check(bnk::kv_clamp_safety(0.0) == 0.90, "zero falls back to the default");
+    check(bnk::kv_clamp_safety(-2.0) == 0.90, "negative falls back to the default");
+    check(bnk::kv_clamp_safety(std::nan("")) == 0.90, "NaN falls back to the default");
+    check(bnk::kv_capacity_bytes(10 * gib, bnk::kv_clamp_safety(-1)) == 9 * gib, "clamped capacity is sane");
+
+    // Reservation tokens saturate and clamp to the context.
+    check(bnk::kv_reservation_tokens(100, 50, 262144) == 150, "prompt + max_tokens");
+    check(bnk::kv_reservation_tokens(262144, 2048, 262144) == 262144, "clamped to the context");
+    check(bnk::kv_reservation_tokens(100, -5, 262144) == 100, "negative max_tokens counts as zero");
+    check(bnk::kv_reservation_tokens(mx - 1, mx - 1, 262144) == 262144, "saturates instead of wrapping");
+    check(bnk::kv_saturating_add(mx - 1, 5) == mx, "saturating add caps at the maximum");
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     return failures ? 1 : 0;

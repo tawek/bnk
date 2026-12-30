@@ -86,6 +86,14 @@ void MtpLayer::ensure_ctx(int cells) {
     }
 }
 
+size_t MtpLayer::ctx_bytes_total(int cells) const {
+    size_t n = 2 * vmem_round((size_t) cells * kv_cell_bytes_);
+    if (sparse_)
+        n += vmem_round((size_t) cells * qsh_.id * sizeof(half)) +
+             vmem_round((size_t) (cells / qsh_.ratio + 1) * qsh_.id * sizeof(float));
+    return n;
+}
+
 size_t MtpLayer::ctx_bytes_needed(int cells) const {
     auto more = [](const ElasticBuf & e, size_t bytes) {
         const size_t b = vmem_round(bytes);

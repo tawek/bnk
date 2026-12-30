@@ -39,6 +39,8 @@ public:
     void ensure_ctx(int cells);
     void release_ctx(int cells);
     size_t ctx_bytes_needed(int cells) const;
+    // the full ctx_bytes_needed() sum from an empty slot: what a conversation of `cells` cells costs the drafter
+    size_t ctx_bytes_total(int cells) const;
     // f(device ptr, bytes) over the buffers holding cells [0, cells) (for parking a conversation)
     template <typename F> void each_ctx(int cells, F && f) { each_ctx_of((int) (cur_ - slots_.data()), cells, f); }
     // the same over another slot's buffers (forking a conversation's prefix between slots)
