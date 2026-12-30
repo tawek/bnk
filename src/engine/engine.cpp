@@ -2431,6 +2431,72 @@ size_t Engine::kv_bytes_mapped() const {
     return b + (next_ ? next_->kv_bytes_mapped() : 0);
 }
 
+size_t Engine::kv_budget_total() const {
+    size_t t = 0;
+    for (const Engine * s = this; s; s = s->next_.get()) t += s->budget_.limit();
+    return t;
+}
+
+size_t Engine::kv_conv_bytes(size_t tokens) const {
+    // the fixed part: the per-seq buffers allocated once at load and not grown with the conversation --
+    // the GDN conv/state (and their pipeline shadow copies) and, in bnkv modes, the means and the fixed
+    // recent-token caches (the high-precision window)
+    size_t b = 0;
+    for (const Engine * s = this; s; s = s->next_.get()) {
+        if (!s->seqs_.empty()) {
+            const Seq & q = *s->seqs_[0];
+            for (const auto & x : q.conv_buf) b += x.n * sizeof(float);
+            for (const auto & x : q.ssm_state) b += x.n * sizeof(float);
+            for (const auto & x : q.conv_shadow) b += x.n * sizeof(float);
+            for (const auto & x : q.ssm_shadow) b += x.n * sizeof(float);
+            for (const auto & x : q.bnkv_mu_k) b += x.n * sizeof(float);
+            for (const auto & x : q.bnkv_mu_v) b += x.n * sizeof(float);
+            for (const auto & x : q.bnkv_cache_k) b += x.n * sizeof(half);
+            for (const auto & x : q.bnkv_cache_v) b += x.n * sizeof(half);
+            for (const auto & x : q.bnkv_cache_tag) b += x.n * sizeof(int32_t);
+            for (const auto & x : q.bnkv_cache_stamp) b += x.n * sizeof(uint32_t);
+        }
+        // the growing part: one token's KV rows over this stage's attention layers at the current mode
+        const Config & c = s->cfg();
+        size_t per = 0;
+        for (int st : s->states_) {
+            const int il = s->phys_[st];
+            if (!c.is_attn(il)) continue;
+            per += kv_bnkv()
+                       ? (bnkv_mode_k_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                          bnkv_mode_v_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) + (size_t) c.n_head_kv * 4 +
+                          bnkv_mode_kqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim) +
+                          bnkv_mode_vqh_row_bytes(kv_mode(), c.n_head_kv, c.head_dim))
+                       : 2 * (size_t) c.n_head_kv * kv_row_halves(c.head_dim) * sizeof(half);
+            if (s->model_.layers[il].idx_q.valid() && c.compress_ratio[il] > 0 && !getenv("BNK_NO_QSA"))
+                per += (size_t) (c.idx_dim * sizeof(half) + c.idx_dim * sizeof(float) / c.compress_ratio[il]);
+        }
+        b += tokens * per;
+    }
+    return b;
+}
+
+size_t Engine::kv_mapped_slot(int slot) const {
+    size_t b = 0;
+    for (const Engine * s = this; s; s = s->next_.get()) {
+        if (slot < 0 || slot >= (int) s->seqs_.size()) continue;
+        const Seq & q = *s->seqs_[slot];
+        for (size_t il = 0; il < q.kv_k.size(); ++il)
+            b += q.kv_k[il].mapped() + q.kv_v[il].mapped() + q.kv_k_qh[il].mapped() + q.kv_v_qh[il].mapped() +
+                 q.kv_k_sc[il].mapped() + q.kv_v_sc[il].mapped() +
+                 q.kv_raw[il].mapped() + q.kv_pool[il].mapped();
+        for (size_t il = 0; il < q.bnkv_cache_k.size(); ++il)
+            b += q.bnkv_cache_k[il].n * 2 + q.bnkv_cache_v[il].n * 2 + q.bnkv_cache_tag[il].n * 4 + q.bnkv_cache_stamp[il].n * 4;
+    }
+    return b;
+}
+
+size_t Engine::kv_budget_free() const {
+    size_t f = std::numeric_limits<size_t>::max();
+    for (const Engine * s = this; s; s = s->next_.get()) f = std::min(f, s->budget_.free());
+    return f;
+}
+
 void Engine::sync_positions(const std::vector<int32_t> & tokens) {
     if (!mrope_) return;
     const auto & h = cur_->history;

@@ -6,7 +6,11 @@
 //        {"op":"cancel","id":..}   {"op":"stats"}   {"op":"reset"}   {"op":"quit"}
 //   Up to `slots` generate requests run at once (each in a conversation slot of its own; --slots): one is admitted
 //   (its prompt read) while the others keep decoding between its prompt chunks (BNK_READ_SHARE of each chunk's
-//   time, 0.5 by default), then all of them decode together, one batched forward per round.
+//   time, 0.5 by default), then all of them decode together, one batched forward per round. Admission is static:
+//   a request is admitted only when the summed worst-case footprint of everything in flight
+//   (prompt + max_tokens each, priced by the engine's per-conversation cost function) fits the KV budget
+//   pool, so an admitted generation can never run out of VRAM mid-flight; requests that do not fit yet
+//   wait in the queue.
 //   out: {"type":"ready",..}  {"type":"prefill","id":..}  {"type":"tokens","id":..,"ids":[..]}
 //        {"type":"done","id":..,"reason":"stop|length|cancel|context"} {"type":"error",..}
 //        {"type":"telemetry",..}: every 250 ms while working and every second while idle (also the answer to
@@ -34,6 +38,7 @@
 
 #include "core/util.h"
 #include "engine/generate.h"
+#include "server/admission.h"
 #include "server/busy_slots.h"
 #include "server/json.h"
 #include "vision/images.h"
@@ -442,6 +447,61 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
         // reader through the next checkpoint segment, even after retirement.
         eng.set_busy(busy_slots(active, shown));
     };
+    // ---- Static admission control. The capacity is the KV budget pool (summed over GPUs) times a safety
+    // margin, in bytes. Every admitted request reserves its worst case up front -- the engine's own cost
+    // function for a conversation of prompt + max_tokens cells (a fixed per-conversation allocation plus the
+    // length-dependent KV growth) -- and keeps the reservation until it finishes, so the admitted set can
+    // never cross the capacity mid-generation and no client sees a memory error.
+    // There is no fixed concurrency count: how many run at once falls out of the arithmetic for their sizes.
+    // Engines without budget accounting (kv_budget_total() == 0, or no cost known and nothing resident to
+    // estimate from) admit by free slot alone, as before.
+    const double kv_safety = getenv("BNK_KV_SAFETY") ? atof(getenv("BNK_KV_SAFETY")) : 0.90;
+    bool kv_logged = false;
+    auto capacity_bytes = [&]() -> size_t {
+        const size_t total = eng.kv_budget_total();
+        if (!total) return std::numeric_limits<size_t>::max();
+        if (!kv_logged) {
+            kv_logged = true;
+            fprintf(stderr, "bnk: serve: KV admission budget %.2f GiB x %.2f = %.2f GiB (a %zu-token conversation costs %.2f GiB)\n",
+                    total / 1073741824.0, kv_safety, (double) total * kv_safety / 1073741824.0,
+                    (size_t) 262144, eng.kv_conv_bytes(262144) / 1073741824.0);
+        }
+        return kv_capacity_bytes(total, kv_safety);
+    };
+    auto conv_cost = [&](size_t tokens) -> size_t {
+        if (const size_t c = eng.kv_conv_bytes(tokens)) return c;
+        // the engine does not price conversations: estimate the per-token cost at runtime from the
+        // resident slots (their mapped bytes per history token); 0 = still unknown (admission by slot)
+        size_t per = 0;
+        for (auto & a : active) {
+            eng.select(a->slot);
+            const int p = eng.pos();
+            if (p > 0) per = std::max(per, eng.kv_mapped_slot(a->slot) / (size_t) p);
+        }
+        return per * tokens;
+    };
+    auto reserved_bytes = [&]() -> size_t {
+        size_t r = 0;
+        for (auto & a : active) r += conv_cost(a->prompt.size() + (size_t) a->max_tokens);
+        return r;
+    };
+    std::string held_id;   // the queued request last reported as waiting for budget (log once per request)
+    auto fits_admission = [&](const Json & req) -> bool {
+        if ((int) active.size() >= n_slots) return false;
+        if (active.empty()) return true;   // a single oversized request still gets its turn (best effort)
+        const size_t cap = capacity_bytes();
+        if (cap == std::numeric_limits<size_t>::max()) return true;
+        const size_t need = conv_cost(req["prompt"].a.size() + (size_t) req["max_tokens"].num(1024));
+        const size_t res = reserved_bytes();
+        if (kv_admission_fits(res, need, cap)) return true;
+        const std::string id = req["id"].str();
+        if (id != held_id) {
+            held_id = id;
+            fprintf(stderr, "bnk: serve: holding %s for KV budget (reserved %.2f + %.2f > capacity %.2f GiB)\n",
+                    id.c_str(), res / 1073741824.0, need / 1073741824.0, cap / 1073741824.0);
+        }
+        return false;
+    };
     // reads one request's prompt into a free slot (the others wait meanwhile); false = it failed or ended at once
     auto admit = [&](Json & req) -> bool {
         const std::string id = req["id"].str();
@@ -778,9 +838,11 @@ int serve_main(EngineApi & eng, const GenOptions & gopt, const std::string & mod
                 continue;
             }
             if (quit) break;
-            // a generate request while a slot is free; anything else (reset ...) once nothing is in flight
+            // a generate request while a slot is free and its worst-case footprint fits the KV budget
+            // (fits_admission); anything else (reset ...) once nothing is in flight
             if (!queue.empty() &&
-                (active.empty() || ((int) active.size() < n_slots && queue.front()["op"].str() == "generate"))) {
+                (active.empty() || ((int) active.size() < n_slots && queue.front()["op"].str() == "generate" &&
+                                     fits_admission(queue.front())))) {
                 req = queue.front();
                 queue.pop_front();
                 have = true;

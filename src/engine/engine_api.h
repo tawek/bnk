@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -117,6 +118,20 @@ public:
     // new conversation over rolling a sibling's slot back
     virtual bool can_fork() const { return false; }
     virtual int park_min() const { return 2048; }   // tokens a conversation must have to be worth keeping (parking)
+    // KV budget accounting for the server's static admission control.
+    // The cost model is a single per-engine strategy function: kv_conv_bytes(tokens) returns the total
+    // VRAM a conversation occupying `tokens` cells needs at the current KV mode -- the fixed per-slot
+    // allocation (recurrent state, high-precision recent-token caches, ...) plus the length-dependent KV
+    // growth.
+    // How the bytes split between fixed and per-token is the engine's own business and stays inside.
+    // 0 = unknown (the server estimates at runtime from resident slots). The capacity side is the summed
+    // budget-pool limit across stages/GPUs (0 = no budget accounting: admission by free slot alone).
+    // kv_mapped_slot() reports the resident mapped bytes for one slot (0 = unknown) and kv_budget_free()
+    // the binding stage's free pool (the maximum = no accounting).
+    virtual size_t kv_budget_total() const { return 0; }
+    virtual size_t kv_conv_bytes(size_t tokens) const { return 0; }
+    virtual size_t kv_mapped_slot(int) const { return 0; }
+    virtual size_t kv_budget_free() const { return std::numeric_limits<size_t>::max(); }
 
     // Lookahead on a two-stage pipeline (docs/LOOKAHEAD.md): while the second stage runs a verify window, the
     // first stage runs the window that follows if every draft is accepted. false: unsupported (the calls throw).

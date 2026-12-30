@@ -237,6 +237,10 @@ public:
     void spec_discard() override;
     void spec_abort() override;
     int park_min() const override { return opt_.park_min; }
+    size_t kv_budget_total() const override;
+    size_t kv_conv_bytes(size_t tokens) const override;
+    size_t kv_mapped_slot(int slot) const override;
+    size_t kv_budget_free() const override;
     // slots with a request in flight (decoding, or the prompt being read): never moved off the GPU to make room
     void set_busy(const std::vector<int> & slots);
     int parked() const { return (int) parked_.size(); }

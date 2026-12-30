@@ -63,6 +63,10 @@ public:
     int reusable(const std::vector<int32_t> & prompt) const override;
     bool can_fork() const override;
     int park_min() const override { return opt_.park_min; }
+    size_t kv_budget_total() const override;
+    size_t kv_conv_bytes(size_t tokens) const override;
+    size_t kv_mapped_slot(int slot) const override;
+    size_t kv_budget_free() const override;
     int snap_every() const override {
         static const int n = getenv("BNK_SNAP_EVERY") ? atoi(getenv("BNK_SNAP_EVERY")) : 8192;
         return n;
@@ -314,6 +318,7 @@ private:
     void pinned_give(uint8_t * p, size_t cap);
     void drop_parked(size_t idx);
     uint64_t park_slot(int slot, uint64_t keep_id, bool move_ckpts);
+    size_t kv_bytes_fixed_per_conv() const;   // internal: the fixed part of kv_conv_bytes()
     void restore_parked(uint64_t id);
     void fork_parked(uint64_t id, int pos);
     void fork_slot(int src, int pos);

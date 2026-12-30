@@ -180,6 +180,79 @@ size_t ChonkEngine::kv_bytes_mapped() const {
     return b;
 }
 
+size_t ChonkEngine::kv_budget_total() const {
+    size_t t = 0;
+    for (const auto & sp : stages_) t += sp->budget.limit();
+    return t;
+}
+
+size_t ChonkEngine::kv_bytes_fixed_per_conv() const {
+    // the per-slot buffers allocated once at load and not grown with the conversation: the GDP conv/state
+    // snapshots and, in bnkv modes, the means and the fixed recent-token caches (the high-precision window)
+    size_t b = 0;
+    for (const auto & sp : stages_) {
+        if (sp->slots.empty()) continue;
+        const SlotState & sl = *sp->slots[0];
+        for (const auto & x : sl.conv) b += x.n * sizeof(float);
+        for (const auto & x : sl.ssm) b += x.n * sizeof(float);
+        for (const auto & x : sl.conv_win) b += x.n * sizeof(float);
+        for (const auto & x : sl.ssm_hist) b += x.n * sizeof(float);
+        for (const auto & x : sl.bnkv_mu_k) b += x.n * sizeof(float);
+        for (const auto & x : sl.bnkv_mu_v) b += x.n * sizeof(float);
+        for (const auto & x : sl.bnkv_cache_k) b += x.n * sizeof(half);
+        for (const auto & x : sl.bnkv_cache_v) b += x.n * sizeof(half);
+        for (const auto & x : sl.bnkv_cache_tag) b += x.n * sizeof(int32_t);
+        for (const auto & x : sl.bnkv_cache_stamp) b += x.n * sizeof(uint32_t);
+    }
+    return b;
+}
+
+size_t ChonkEngine::kv_conv_bytes(size_t tokens) const {
+    // mirrors ensure_ctx(): context grows in 4096-token chunks and every elastic buffer maps
+    // vmem_round(target * row) bytes, so the cost of a conversation is this sum
+    const bool bnkv = kv_bnkv(), zh = kv_bnkv_zh();
+    const size_t target = tokens == 0 ? 0 : std::min<size_t>((size_t) opt_.max_ctx, (tokens + 4095) / 4096 * 4096);
+    const size_t k_r = vmem_round(bnkv ? target * bnkv_mode_k_row_bytes(kv_mode(), 1, cfg_.head_dim)
+                                       : chonk_cache_bytes(target, cfg_.head_dim));
+    const size_t v_r = vmem_round(bnkv ? target * bnkv_mode_v_row_bytes(kv_mode(), 1, cfg_.head_dim)
+                                       : chonk_cache_bytes(target, cfg_.head_dim));
+    const size_t kqh_r = zh ? vmem_round(target * bnkv_mode_kqh_row_bytes(kv_mode(), 1, cfg_.head_dim)) : 0;
+    const size_t vqh_r = zh ? vmem_round(target * bnkv_mode_vqh_row_bytes(kv_mode(), 1, cfg_.head_dim)) : 0;
+    const size_t sc_r = bnkv ? vmem_round(target * sizeof(half)) : 0;
+    const size_t ik_r = vmem_round(chonk_cache_bytes(target, cfg_.idx_dim));
+    size_t b = kv_bytes_fixed_per_conv();
+    for (const auto & sp : stages_)
+        for (const auto & blk : sp->W.blocks)
+            if (blk.mixer == '*')
+                b += k_r + v_r + kqh_r + vqh_r + 2 * sc_r + (blk.idx_wq.valid() ? ik_r : 0);
+    if (mtp_.loaded())
+        b += 2 * vmem_round(chonk_cache_bytes(target, cfg_.head_dim)) + ik_r;   // the MTP head's own K/V (+ indexer)
+    return b;
+}
+
+size_t ChonkEngine::kv_mapped_slot(int slot) const {
+    size_t b = 0;
+    for (const auto & sp : stages_) {
+        if (slot < 0 || slot >= (int) sp->slots.size()) continue;
+        const SlotState & sl = *sp->slots[slot];
+        for (const auto & e : sl.kc) b += e.mapped();
+        for (const auto & e : sl.vc) b += e.mapped();
+        for (const auto & e : sl.kv_k_qh) b += e.mapped();
+        for (const auto & e : sl.kv_v_qh) b += e.mapped();
+        for (const auto & e : sl.kv_k_sc) b += e.mapped();
+        for (const auto & e : sl.kv_v_sc) b += e.mapped();
+        for (const auto & e : sl.ikc) b += e.mapped();
+    }
+    if (mtp_.loaded() && !convs_.empty()) b += mtp_.kv_bytes_mapped() / convs_.size();   // shared estimate
+    return b;
+}
+
+size_t ChonkEngine::kv_budget_free() const {
+    size_t f = std::numeric_limits<size_t>::max();
+    for (const auto & sp : stages_) f = std::min(f, sp->budget.free());
+    return f;
+}
+
 void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
     opt_ = opt;
     // Chonk's q8 cache is its own packed layout (BNK_CHONK_Q8, FP16 dense prefix), not the kvq
