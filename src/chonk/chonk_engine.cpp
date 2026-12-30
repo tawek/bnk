@@ -470,7 +470,7 @@ void ChonkEngine::load(const std::string & path, const EngineOptions & opt) {
 
     // Auto-size chunk_: keep generous elastic KV headroom when running multi-slot or >=256K context
     const int chunk_req = env_int("BNK_CHONK_CHUNK", offload_ ? 1024 : 2048);
-    chunk_ = std::max(kChonkWin + 1, std::min(chunk_req, 2048));
+    chunk_ = std::max(kChonkWin + 1, std::min(chunk_req, 4096));
     if (!getenv("BNK_CHONK_CHUNK")) {
         const size_t total_ctx_req = (size_t) n_slots * (size_t) opt.max_ctx;
         if (min_free < (size_t) 2000 << 20) chunk_ = std::min(chunk_, 512);
